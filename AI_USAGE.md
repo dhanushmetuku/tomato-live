@@ -206,3 +206,10 @@ Honest log of AI-assisted work performed during the build, updated at the end of
   - Created public repository `https://github.com/dhanushmetuku/tomato-live`.
 - **What was wrong and fixed:** _(none)_
 - **My review notes:** _(leave blank for human reviewer)_
+
+## Deployment fix (Oracle Cloud)
+
+- **Date:** 2026-12-26
+- **Tool:** Antigravity (Gemini)
+- **What was wrong and fixed:** First live boot with `SEED_DEMO=true` on Oracle Cloud (`VM.Standard.E2.1.Micro`, `129.225.82.170`) failed in `app/domain/auth.py` with `KeyError: "Attempt to overwrite 'created' in LogRecord"` because `created` is a reserved attribute on Python's `logging.LogRecord`. Renamed `extra={"created": results}` to `extra={"seeded": results}` and added `test_seed_demo_actors_idempotent` in `tests/test_auth.py`.
+- **My review notes:** _(leave blank for human reviewer)_

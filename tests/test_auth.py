@@ -178,3 +178,29 @@ async def test_bad_credentials_and_tokens_return_401(
         exp_resp = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {expired}"})
         assert exp_resp.status_code == 401
         assert exp_resp.json()["error"]["code"] == "TOKEN_EXPIRED"
+
+
+async def test_seed_demo_actors_idempotent(
+    app_client: AppClientFactory,
+    db_pool: asyncpg.Pool,
+) -> None:
+    cust_pw = secrets.token_urlsafe(12)
+    rest_pw = secrets.token_urlsafe(12)
+    rider_pw = secrets.token_urlsafe(12)
+    async with app_client(
+        seed_demo=True,
+        demo_customer_password=cust_pw,
+        demo_restaurant_password=rest_pw,
+        demo_rider_password=rider_pw,
+    ) as (_app, client):
+        for email, pw, expected_role in (
+            ("customer@demo.example.com", cust_pw, "customer"),
+            ("restaurant@demo.example.com", rest_pw, "restaurant"),
+            ("rider@demo.example.com", rider_pw, "rider"),
+        ):
+            resp = await client.post("/api/auth/login", json={"email": email, "password": pw})
+            assert resp.status_code == 200
+            assert resp.json()["user"]["role"] == expected_role
+
+    async with db_pool.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM users") == 3

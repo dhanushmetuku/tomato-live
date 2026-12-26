@@ -391,5 +391,5 @@ async def seed_demo_actors(pool: asyncpg.Pool, settings: Settings) -> dict[str, 
             role="rider",
             capacity=2,
         )
-    logger.info("Demo seed complete", extra={"created": results})
+    logger.info("Demo seed complete", extra={"seeded": results})
     return results
