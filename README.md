@@ -6,9 +6,11 @@ Order dispatch and live tracking backend for high-throughput city delivery (50,0
 
 ## Live URL
 
-- Pending deployment (host selection not finalized yet). Once deployed, `GET /` redirects to `/docs` and `GET /healthz` checks PostgreSQL and Redis.
-- Architecture, Mermaid diagrams, and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
-- AI usage log: [AI_USAGE.md](AI_USAGE.md).
+- **Live API (Oracle Cloud Always Free, HTTPS):** https://129.225.82.170.sslip.io (`/` redirects to `/docs`)
+- **Health check:** https://129.225.82.170.sslip.io/healthz
+- Deployment guide: [docs/DEPLOY_ORACLE.md](docs/DEPLOY_ORACLE.md)
+- Architecture, Mermaid diagrams, and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md)
+- AI usage log: [AI_USAGE.md](AI_USAGE.md)
 
 ## One-command local setup
 
@@ -231,6 +233,9 @@ python -m scripts.simulate --base-url http://api:8000 --load
   - Server-side `GET /api/riders/:id/offers` (`n=7580` log window): p50 **`4.44 ms`**, p95 **`10.23 ms`**, max `119.37 ms`
   - DB `READY → first offer` (`n=300`): p50 **`116.12 ms`**, p95 **`198.78 ms`**, max **`252.00 ms`** (target: < 2,000 ms)
   - Client-observed (single `httpx.AsyncClient` loop): ping p50 `773.42 ms` / p95 `3125.76 ms`; offer observation lag p50 `1499.49 ms` / p95 `4849.77 ms`.
+- **Live Oracle Cloud Always Free (`VM.Standard.E2.1.Micro`, 1 OCPU / 1 GB RAM + 2 GB swap, over public HTTPS):**
+  - End-to-end smoke test passed (`200`/`201` across `/docs`, `/healthz`, eval actors, location ping, order create, signed webhook, dispatch, accept, AI support, pickup, deliver).
+  - External 100-rider / 300-order `--load` run against `https://129.225.82.170.sslip.io`: DB invariants all **`0`** (`double_accepted=0`, `capacity_violations=0`, `load_drift=0`), `0` container restarts, `48` batched orders, `56` expired & reassigned, `293/299` delivered before drain timeout (`10` transient timeout/`502` errors from 1-OCPU TLS saturation and Caddy/uvicorn keep-alive mismatch — fixed keep-alive mismatch with `keepalive 30s` / `--timeout-keep-alive 75`).
 
 ## Assumptions and known limitations
 

@@ -9,5 +9,9 @@
 	reverse_proxy api:8000 {
 		# Disable response buffering so SSE (/api/orders/:id/track) streams immediately.
 		flush_interval -1
+		# Keep upstream idle timeout strictly shorter than uvicorn --timeout-keep-alive (75s).
+		transport http {
+			keepalive 30s
+		}
 	}
 }
