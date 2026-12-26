@@ -202,6 +202,7 @@ Honest log of AI-assisted work performed during the build, updated at the end of
   - Verified 51/51 `.env.example` keys present in `README.md` and 48/48 app keys present in `app/config.py` (3 compose-only).
   - Verified OpenAPI routes on live `http://127.0.0.1:8000/openapi.json` match the brief character-for-character.
   - Ran `scripts/simulate.py --base-url http://api:8000 --load` with all 3 bonus flags enabled: exit `0`, `300/300` delivered, `46` expired & reassigned, `49` batched orders, `79` DB invariant samples, `0` errors, `0` invariant failures; server-side ping p95 `32.83 ms`, DB `READY -> first offer` p95 `198.78 ms` / max `252.00 ms`.
-  - Git init + `gitleaks` scan run next (recorded in Phase 10 final report).
+  - Initialized git on `main` (commit `e05137f`, 72 files, `.env` excluded) and ran `zricethezav/gitleaks:v8.21.2 detect --source /repo --verbose` over the full history: `1 commits scanned`, `no leaks found`.
+  - Created public repository `https://github.com/dhanushmetuku/tomato-live`.
 - **What was wrong and fixed:** _(none)_
 - **My review notes:** _(leave blank for human reviewer)_
