@@ -94,17 +94,22 @@ def compute_total(items: list[OrderItem]) -> int:
 def compute_request_hash(
     restaurant_id: str,
     items: list[OrderItem],
-    drop_lat: float,
-    drop_lng: float,
+    drop_lat: float | None,
+    drop_lng: float | None,
 ) -> str:
     """Return a deterministic SHA-256 digest of the canonical order creation payload."""
+    delivery: dict[str, float] | None = (
+        {"lat": float(drop_lat), "lng": float(drop_lng)}
+        if drop_lat is not None and drop_lng is not None
+        else None
+    )
     canonical = {
         "restaurant_id": restaurant_id.lower(),
         "items": [
             {"name": item.name, "quantity": item.quantity, "unit_price": item.unit_price}
             for item in items
         ],
-        "delivery": {"lat": float(drop_lat), "lng": float(drop_lng)},
+        "delivery": delivery,
     }
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -187,8 +192,8 @@ async def create_order(
     customer_id: str,
     restaurant_id: str,
     items: list[OrderItem],
-    drop_lat: float,
-    drop_lng: float,
+    drop_lat: float | None = None,
+    drop_lng: float | None = None,
     idempotency_key: str,
 ) -> CreateOrderResult:
     """Create an order idempotently with atomic INSERT ... ON CONFLICT DO NOTHING."""
@@ -200,6 +205,12 @@ async def create_order(
             400,
             "VALIDATION_ERROR",
             "Idempotency-Key header must be at most 128 characters",
+        )
+    if (drop_lat is None) != (drop_lng is None):
+        raise AppError(
+            400,
+            "VALIDATION_ERROR",
+            "delivery must include both lat and lng when provided",
         )
 
     total = compute_total(items)
@@ -220,8 +231,19 @@ async def create_order(
                 drop_lat, drop_lng, items, idempotency_key, request_hash, promised_at
             )
             SELECT
-                $1::uuid, r.id, 'PLACED', 'PENDING', $3::integer,
-                $4::double precision, $5::double precision, $6::jsonb, $7::text, $8::text,
+                $1::uuid,
+                r.id,
+                'PLACED',
+                'PENDING',
+                $3::integer,
+                COALESCE(
+                    $4::double precision,
+                    CASE WHEN r.lat + 0.005 <= 90 THEN r.lat + 0.005 ELSE r.lat - 0.005 END
+                ),
+                COALESCE($5::double precision, r.lng),
+                $6::jsonb,
+                $7::text,
+                $8::text,
                 now() + make_interval(mins => r.prep_minutes + $9::integer)
             FROM restaurants r
             WHERE r.id = $2::uuid

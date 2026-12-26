@@ -8,10 +8,13 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request, Response
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import RedirectResponse
 
+from app.api.models import ErrorResponse, PaymentWebhookRequest
 from app.api.routes import admin, auth, health, orders, payments, riders, support
 from app.api.routes import eval as eval_routes
 from app.config import Settings, load_settings
@@ -109,6 +112,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     fastapi_app.include_router(support.router)
     fastapi_app.include_router(admin.router)
     fastapi_app.include_router(eval_routes.router)
+
+    def custom_openapi() -> dict[str, Any]:
+        if fastapi_app.openapi_schema is not None:
+            return fastapi_app.openapi_schema
+        schema = get_openapi(
+            title=fastapi_app.title,
+            version=fastapi_app.version,
+            description=fastapi_app.description,
+            routes=fastapi_app.routes,
+        )
+        components_schemas = schema.setdefault("components", {}).setdefault("schemas", {})
+
+        # Document webhook request schema without parsing JSON before raw-body HMAC verification.
+        webhook_schema = PaymentWebhookRequest.model_json_schema(
+            ref_template="#/components/schemas/{model}"
+        )
+        webhook_defs = webhook_schema.pop("$defs", {})
+        for def_name, def_schema in webhook_defs.items():
+            components_schemas[def_name] = def_schema
+        components_schemas["PaymentWebhookRequest"] = webhook_schema
+
+        if "ErrorResponse" not in components_schemas:
+            components_schemas["ErrorResponse"] = ErrorResponse.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+
+        # Remove FastAPI's auto-generated 422 HTTPValidationError; validation returns 400.
+        for path_item in schema.get("paths", {}).values():
+            for operation in path_item.values():
+                if not isinstance(operation, dict):
+                    continue
+                responses = operation.get("responses", {})
+                resp_422 = responses.get("422")
+                if isinstance(resp_422, dict):
+                    ref = (
+                        resp_422.get("content", {})
+                        .get("application/json", {})
+                        .get("schema", {})
+                        .get("$ref", "")
+                    )
+                    if ref.endswith("/HTTPValidationError"):
+                        responses.pop("422", None)
+                        responses.setdefault(
+                            "400",
+                            {
+                                "description": "Invalid input or missing required header",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/ErrorResponse"}
+                                    }
+                                },
+                            },
+                        )
+
+        components_schemas.pop("HTTPValidationError", None)
+        components_schemas.pop("ValidationError", None)
+
+        # Mark Idempotency-Key required in docs while keeping runtime 400 MISSING_IDEMPOTENCY_KEY.
+        orders_post = schema.get("paths", {}).get("/api/orders", {}).get("post", {})
+        for param in orders_post.get("parameters", []):
+            if param.get("in") == "header" and param.get("name") == "Idempotency-Key":
+                param["required"] = True
+                param["schema"] = {"type": "string", "title": "Idempotency-Key"}
+
+        fastapi_app.openapi_schema = schema
+        return schema
+
+    fastapi_app.openapi = custom_openapi  # type: ignore[method-assign]
 
     return fastapi_app
 

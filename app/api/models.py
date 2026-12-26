@@ -68,7 +68,10 @@ class RegisterRequest(BaseModel):
 
     email: EmailStr
     password: str = Field(min_length=8, max_length=256)
-    role: str = Field(description="customer, restaurant, or rider (admin forbidden)")
+    role: str = Field(
+        description="customer, restaurant, or rider (admin forbidden)",
+        json_schema_extra={"enum": ["customer", "restaurant", "rider"]},
+    )
     restaurant_name: str | None = Field(default=None, max_length=120)
     lat: float | None = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
     lng: float | None = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
@@ -205,8 +208,8 @@ class CreateOrderRequest(BaseModel):
     )
 
     restaurant_id: UUID
-    items: list[OrderItemRequest] = Field(min_length=1, max_length=100)
-    delivery: GeoPoint
+    items: list[OrderItemRequest] = Field(default_factory=list, max_length=100)
+    delivery: GeoPoint | None = None
 
 
 class OrderStatusUpdateRequest(BaseModel):
@@ -237,6 +240,36 @@ class OrderResponse(BaseModel):
     updated_at: datetime
     batch_group_id: str | None = None
     batch_stops: list[dict[str, Any]] | None = None
+
+
+class PaymentWebhookData(BaseModel):
+    """Data payload inside a payment.succeeded webhook event."""
+
+    order_id: str
+    amount: int = Field(ge=0, le=2_147_483_647)
+
+
+class PaymentWebhookRequest(BaseModel):
+    """Documented request schema for POST /api/payments/webhook (raw bytes verified first)."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "id": "evt_123",
+                    "type": "payment.succeeded",
+                    "data": {
+                        "order_id": "00000000-0000-0000-0000-000000000001",
+                        "amount": 360,
+                    },
+                }
+            ]
+        }
+    )
+
+    id: str = Field(min_length=1)
+    type: str = Field(min_length=1)
+    data: PaymentWebhookData
 
 
 class PaymentWebhookResponse(BaseModel):

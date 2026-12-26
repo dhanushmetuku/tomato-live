@@ -214,3 +214,21 @@ Honest log of AI-assisted work performed during the build, updated at the end of
 - **What was wrong and fixed:** First live boot with `SEED_DEMO=true` on Oracle Cloud (`VM.Standard.E2.1.Micro`, `129.225.82.170`) failed in `app/domain/auth.py` with `KeyError: "Attempt to overwrite 'created' in LogRecord"` because `created` is a reserved attribute on Python's `logging.LogRecord`. Renamed `extra={"created": results}` to `extra={"seeded": results}` and added `test_seed_demo_actors_idempotent` in `tests/test_auth.py`.
 - **My review notes:** _(leave blank for human reviewer)_
 - **Live load test & keep-alive fix:** External `scripts/simulate.py --base-url https://129.225.82.170.sslip.io --load` hit `double_accepted=0`, `capacity_violations=0`, `load_drift=0`, `0` restarts, `48` batched orders, and `56` expired/reassigned offers, while catching a Caddy/uvicorn keep-alive race (`502 use of closed network connection` because uvicorn defaulted to 5 s vs Caddy 120 s). Fixed by setting Caddy `keepalive 30s` and uvicorn `--timeout-keep-alive 75`. Recorded honestly in `README.md` (`293/299` delivered before drain timeout under 1-OCPU `E2.1.Micro` TLS saturation).
+
+## API & OpenAPI contract fixes
+
+- **Date:** 2026-12-26
+- **Tool:** Antigravity (Gemini)
+- **What I asked:** Fix 5 API/OpenAPI contract issues (minimal `POST /api/orders` body + zero-total payment check, `400` `ErrorResponse` and remove `HTTPValidationError`, document webhook body while keeping raw-body HMAC verification, mark `Idempotency-Key` required while keeping `400`, document `role` as `customer`/`restaurant`/`rider`), writing a failing test for each first.
+- **What was generated:**
+  - `tests/test_contract_fixes.py`: 5 regression tests (confirmed failing 5/5 before edits).
+  - `app/api/models.py`: optional `items` (default `[]`) and `delivery` (default `None`) on `CreateOrderRequest`; `PaymentWebhookData` and `PaymentWebhookRequest` schema models; `json_schema_extra={"enum": ["customer", "restaurant", "rider"]}` on `RegisterRequest.role` (retaining `403` for `admin`).
+  - `app/domain/orders.py` & `app/api/routes/orders.py`: handle `drop_lat`/`drop_lng` as `None` (defaulting delivery near the restaurant via SQL `COALESCE` offset `0.005` lat, rejecting half-specified coordinates), keep `total = 0` valid for payment webhook.
+  - `app/api/routes/payments.py`: attach `openapi_extra.requestBody` referencing `#/components/schemas/PaymentWebhookRequest` without parsing JSON before raw-body HMAC verification.
+  - `app/main.py`: `custom_openapi` registers `PaymentWebhookRequest`/`PaymentWebhookData` and `ErrorResponse`, converts FastAPI's auto-generated `422 HTTPValidationError` responses to `400 ErrorResponse` (keeping intentional semantic `422`s), removes `HTTPValidationError`/`ValidationError`, and marks `Idempotency-Key` `required: True` in OpenAPI while keeping runtime `400 MISSING_IDEMPOTENCY_KEY`.
+- **What was checked and how:**
+  - Note: `docs/BRIEF.md` is not present on disk (`docs/` only has `DEPLOY_ORACLE.md`), so the brief pasted in chat was checked (it specifies no `POST /api/orders` body fields beyond the `Idempotency-Key` header).
+  - Verified `tests/test_contract_fixes.py` failed 5/5 before implementation edits.
+  - Verified in Docker against real PostgreSQL 16 (`tomato_test`) and Redis 7 (DB index `1`): `ruff 0.8.6 check .` (`All checks passed!`), `ruff 0.8.6 format --check .` (`60 files already formatted`), `mypy app` (`Success: no issues found in 41 source files`), `pytest -v` (`64 passed in 57.99s`), plus OpenAPI `$ref`/contract assertion script (`dangling_refs: 0`).
+- **What was wrong and fixed:** _(none)_
+- **My review notes:** _(leave blank for human reviewer)_

@@ -98,8 +98,8 @@ async def create_order_route(
             OrderItem(name=item.name, quantity=item.quantity, unit_price=item.unit_price)
             for item in body.items
         ],
-        drop_lat=body.delivery.lat,
-        drop_lng=body.delivery.lng,
+        drop_lat=body.delivery.lat if body.delivery is not None else None,
+        drop_lng=body.delivery.lng if body.delivery is not None else None,
         idempotency_key=idempotency_key,
     )
     response.headers["Location"] = f"/api/orders/{result.order.id}"

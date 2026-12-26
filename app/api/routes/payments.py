@@ -30,6 +30,16 @@ _MAX_INT32 = 2_147_483_647
         422: ERROR_RESPONSES[422],
         503: ERROR_RESPONSES[503],
     },
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {"$ref": "#/components/schemas/PaymentWebhookRequest"}
+                }
+            },
+        }
+    },
     summary="Process a signed payment webhook event idempotently",
 )
 async def payment_webhook(
