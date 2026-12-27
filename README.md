@@ -2,13 +2,14 @@
 
 Order dispatch and live tracking backend for high-throughput city delivery (50,000 orders/day in one city). Built with Python 3.12, FastAPI, Pydantic v2, PostgreSQL 16 (`asyncpg`, explicit SQL), and Redis 7.
 
-> **Current stage:** Phases 1–10 complete — all mandatory (`M1`–`M7`), good-to-have (`G1`–`G2`), and bonus (`B1`–`B3`) features implemented and verified against real PostgreSQL 16 and Redis 7 (`72 passed`, `ruff==0.8.6` clean, `mypy` clean, `scripts/simulate.py --load` exit `0`).
+> **Current stage:** Phases 1–10 complete — all mandatory (`M1`–`M7`), good-to-have (`G1`–`G2`), and bonus (`B1`–`B3`) features implemented and verified against real PostgreSQL 16 and Redis 7 (`73 passed`, `mypy` clean, live Oracle Always Free `9a71c5e` `scripts/simulate.py --load` exit `0`, `300/300` delivered, `0` errors, `0` invariant failures).
 
 ## Live URL
 
 - **Live API (Oracle Cloud Always Free, HTTPS):** https://129.225.82.170.sslip.io (`/` redirects to `/docs`)
 - **Health check:** https://129.225.82.170.sslip.io/healthz
 - Deployment guide: [docs/DEPLOY_ORACLE.md](docs/DEPLOY_ORACLE.md)
+- Live bonus feature demos (rate limiting, surge, batching): [docs/BONUS_DEMO.md](docs/BONUS_DEMO.md)
 - Architecture, Mermaid diagrams, and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md)
 - AI usage log: [AI_USAGE.md](AI_USAGE.md)
 
@@ -110,7 +111,7 @@ Demo seeding (`SEED_DEMO=true`) creates these accounts using passwords supplied 
 
 ## Feature status
 
-Every `Done` row is backed by passing tests against real PostgreSQL 16 and Redis 7 (`pytest -v`: `72 passed`).
+Every `Done` row is backed by passing tests against real PostgreSQL 16 and Redis 7 (`pytest -v`: `73 passed`).
 
 | ID | Feature | Status | Proof |
 |---|---|---|---|
@@ -210,7 +211,7 @@ curl -X POST http://localhost:8000/api/support/ask \
 
 ## Bonus demos
 
-Each bonus feature is toggled via an env flag (all default `true` and tuned so the load test passes cleanly):
+Each bonus feature is toggled via an env flag (all default `true` and tuned so the load test passes cleanly). Reproducible commands and redacted live outputs are in [docs/BONUS_DEMO.md](docs/BONUS_DEMO.md).
 
 1. **Rate limiting (`RATE_LIMIT_ENABLED=true`):** Atomic Redis Lua fixed-window buckets return `429` with `Retry-After` (orders `600/min`, pings `10/s`, support `20/min`, login `10/min` per IP and email).
 2. **Surge-aware assignment (`SURGE_ENABLED=true`):** Inspect live state at `GET /api/admin/metrics` (`surge.active`, `surge.ratio`, `surge.effective_radius_km`). In surge, dispatch orders longest-waiting `READY` orders first, widens search radius by `SURGE_RADIUS_MULTIPLIER`, and prefers less-loaded riders within `SURGE_NEAR_TIE_KM`.
@@ -234,9 +235,13 @@ python -m scripts.simulate --base-url http://api:8000 --load
   - Server-side `GET /api/riders/:id/offers` (`n=7580` log window): p50 **`4.44 ms`**, p95 **`10.23 ms`**, max `119.37 ms`
   - DB `READY → first offer` (`n=300`): p50 **`116.12 ms`**, p95 **`198.78 ms`**, max **`252.00 ms`** (target: < 2,000 ms)
   - Client-observed (single `httpx.AsyncClient` loop): ping p50 `773.42 ms` / p95 `3125.76 ms`; offer observation lag p50 `1499.49 ms` / p95 `4849.77 ms`.
-- **Live Oracle Cloud Always Free (`VM.Standard.E2.1.Micro`, 1 OCPU / 1 GB RAM + 2 GB swap, over public HTTPS):**
+- **Live Oracle Cloud Always Free — Topology B (two `VM.Standard.E2.1.Micro` VMs over private VCN, commit `9a71c5e` with online-only surge fix):**
+  - External 100-rider / 300-order `--load` run against `https://129.225.82.170.sslip.io` with DB invariant sampling over an SSH tunnel: exit **`0`** (`212.16 s`), **`300/300`** created (`129.33 s`), **`300/300`** ready, **`300/300`** delivered, `47` intentionally ignored & reassigned, `0` `offers_expired_409`, **`0`** unexpected errors, **`84`** DB invariant samples, **`0`** invariant failures, `max_observed_rider_load = 2`, `/healthz` **`37/37`** `200` (`worker: "ok"`).
+  - Client-observed offer lag (`ready_to_first_offer_ms`, `n=300`): p50 `2276.57 ms`, p95 **`7842.45 ms`**, max `14794.26 ms`.
+  - Client-observed ping (`ping_latency_ms`, `n=3083`): p50 `1287.32 ms`, p95 `5108.87 ms`, max `14932.89 ms`.
+- **Earlier single-VM Oracle Cloud Always Free (`VM.Standard.E2.1.Micro`, 1 OCPU / 1 GB RAM + 2 GB swap, over public HTTPS):**
   - End-to-end smoke test passed (`200`/`201` across `/docs`, `/healthz`, eval actors, location ping, order create, signed webhook, dispatch, accept, AI support, pickup, deliver).
-  - External 100-rider / 300-order `--load` run against `https://129.225.82.170.sslip.io`: DB invariants all **`0`** (`double_accepted=0`, `capacity_violations=0`, `load_drift=0`), `0` container restarts, `48` batched orders, `56` expired & reassigned, `293/299` delivered before drain timeout (`10` transient timeout/`502` errors from 1-OCPU TLS saturation and Caddy/uvicorn keep-alive mismatch — fixed keep-alive mismatch with `keepalive 30s` / `--timeout-keep-alive 75`).
+  - External 100-rider / 300-order `--load` run against `https://129.225.82.170.sslip.io`: DB invariants all **`0`** (`double_accepted=0`, `capacity_violations=0`, `load_drift=0`), `0` container restarts, `48` batched orders, `56` expired & reassigned, `293/299` delivered before drain timeout (`10` transient timeout/`502` errors from 1-OCPU TLS saturation and Caddy/uvicorn keep-alive mismatch — resolved by splitting onto two Always Free VMs and fixing keep-alive).
 
 ## Assumptions and known limitations
 
