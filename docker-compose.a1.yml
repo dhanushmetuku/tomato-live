@@ -1,0 +1,41 @@
+# Oracle Cloud Always Free A1.Flex (ARM64, 1-2 OCPU / 6-12 GB RAM) override.
+# Usage: docker compose -f docker-compose.prod.yml -f docker-compose.a1.yml up --build -d
+
+services:
+  postgres:
+    command:
+      [
+        "postgres",
+        "-c",
+        "shared_buffers=512MB",
+        "-c",
+        "effective_cache_size=2GB",
+        "-c",
+        "work_mem=4MB",
+        "-c",
+        "max_connections=80",
+      ]
+
+  redis:
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "512mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+
+  api:
+    environment:
+      DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-2}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-20}
+      DB_POOL_ACQUIRE_TIMEOUT_MS: ${DB_POOL_ACQUIRE_TIMEOUT_MS:-3000}
+
+  worker:
+    environment:
+      DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-1}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
+      DB_POOL_ACQUIRE_TIMEOUT_MS: ${DB_POOL_ACQUIRE_TIMEOUT_MS:-3000}

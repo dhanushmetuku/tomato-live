@@ -246,3 +246,25 @@ Honest log of AI-assisted work performed during the build, updated at the end of
 - **What was checked and how:** Verified in Docker against real PostgreSQL 16 (`tomato_test`) and Redis 7 (DB index `1`): `ruff 0.8.6 check --no-cache .` (`All checks passed!`), `ruff 0.8.6 format --no-cache --check .` (`60 files already formatted`), `mypy app` (`Success: no issues found in 41 source files`), `pytest -v` (`66 passed in 56.08s`), and OpenAPI `$ref` check (`dangling_refs: 0`).
 - **What was wrong and fixed:** _(none)_
 - **My review notes:** _(leave blank for human reviewer)_
+
+## Performance fixes, simulator invariant gate, and Oracle Always Free topologies
+
+- **Date:** 2026-12-27
+- **Tool:** Antigravity (Gemini)
+- **What I asked:** Stay on Oracle Cloud Always Free; implement fixes 2, 3, 4, 5, and 7 tests-first (one commit each), make `scripts/simulate.py` fail on zero DB invariant samples, profile CPU waste before/after, and prepare A1.Flex ARM64 + two-E2.1.Micro private-VCN deployments in `docs/DEPLOY_ORACLE.md` without pushing or redeploying.
+- **What was generated (separate local commits):**
+  - `1cc27a9` (Fix 2): `OrderEventSnapshot` / `fetch_order_event_snapshot` + `build_tracking_context` eliminate the second `pool.acquire()` inside `publish_order_status_event` on webhook, status transitions, and offer accept (`tests/test_tracking.py`).
+  - `053ac92` (Fix 3): `process_next_dispatch_job` checks for a due `dispatch` job without opening a tx or calling `get_surge_state()`; `SurgeCache(ttl_seconds=1.0)` avoids scanning `riders` per job during bursts (`tests/test_bonus.py`).
+  - `20b7843` (Fix 4): `flag_silent_active_riders` accepts `warned_pairs` (held in `run_offline_sweep_loop`) to log once per silence transition and skip redundant Redis set rewrites (`tests/test_locations.py`).
+  - `2fa1d49` (Fix 5): `DB_POOL_ACQUIRE_TIMEOUT_MS=3000` + `acquire_connection` (via `id(pool)` registry cleared in `close_pool`) fails fast with `503 DEPENDENCY_UNAVAILABLE` and `Retry-After: 5` (`tests/test_errors_and_health.py`).
+  - `a68b9d5` (Fix 7 + invariant gate): `_format_exc` prints exception class names in `scripts/simulate.py`, tracks `orders_creation_elapsed_seconds`, warns when `--database-url` is unset, and fails non-zero with `zero_db_invariant_samples` when `db_invariant_samples == 0` (`tests/test_simulate.py`).
+  - `362ff81` (CPU profile): converted `app/api/deps.py` dependencies to `async def` (eliminating `2,400` `anyio.to_thread.run_sync` calls per 200 requests) and skipped `200 /healthz` `http_request` INFO logs.
+  - Deployments: `docker-compose.a1.yml`, `docker-compose.edge.yml`, `docker-compose.data.yml`, and updated `docs/DEPLOY_ORACLE.md` (private VCN IPs, Redis `--requirepass`, `scram-sha-256`, no public `5432`/`6379`).
+- **What was checked and how:**
+  - Every fix test verified failing before implementation and passing after.
+  - Full suite in Docker (`python:3.12.16`, real Postgres 16 + Redis 7 DB `1`): `ruff 0.8.6 check .` (`All checks passed!`), `ruff 0.8.6 format --check .` (`61 files already formatted`), `mypy app` (`Success: no issues found in 41 source files`), `pytest -v` (`72 passed in 44.10s`).
+  - Before/after CPU profiler (`profile_local.py`): idle 5 s worker CPU `113.55 ms` -> `37.61 ms` (`-66.9%`), idle `riders` seq scans `21` -> `0`, idle `orders` idx scans `21` -> `0`, idle `blks_hit` `1,330` -> `710`, silent-rider warnings over 5 sweeps `100` -> `20`; per-request CPU dropped `61–67%` across all hot routes (`GET /offers` `9.08 -> 2.98 ms`, `POST /location` `10.53 -> 3.60 ms`, `POST /orders` `13.83 -> 5.04 ms`, `POST /webhook` `14.32 -> 5.27 ms`, `POST /status` `15.52–16.85 -> 5.87–6.40 ms`, `POST /accept` `16.69 -> 6.07 ms`).
+  - All 3 Compose topologies validated with `docker compose config --quiet`.
+  - Local `scripts/simulate.py --base-url http://api:8000 --load` with live DB sampling: exit `0`, `300/300` created (`120.61 s` incl. last order's prep sleep), `300/300` delivered, `85` DB samples, `0` errors, `0` invariant failures; client ping p50 `16.19 ms`, p95 `633.61 ms`, offer lag p50 `461.52 ms`, p95 `1,078.39 ms`.
+- **What was wrong and fixed:** Caught `TypeError: cannot create weak reference to 'Pool' object` (`asyncpg.Pool` uses `__slots__`) and `ASYNC109` on `timeout` param name in `acquire_connection`; resolved with `id(pool)` registry + `close_pool` and `acquire_timeout_seconds`.
+- **My review notes:** _(leave blank for human reviewer)_
