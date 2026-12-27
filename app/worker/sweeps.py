@@ -74,10 +74,16 @@ async def run_offline_sweep_loop(
     interval_seconds: float = 5.0,
 ) -> None:
     """Evict silent riders from Redis GEO/seen and flag silent riders with active orders."""
+    warned_pairs: set[tuple[str, str]] = set()
     while not stop_event.is_set():
         try:
             await sweep_stale_riders(redis, offline_seconds=offline_seconds)
-            await flag_silent_active_riders(pool, redis, offline_seconds=offline_seconds)
+            await flag_silent_active_riders(
+                pool,
+                redis,
+                offline_seconds=offline_seconds,
+                warned_pairs=warned_pairs,
+            )
         except Exception:
             logger.exception("Offline rider sweep failed")
         try:

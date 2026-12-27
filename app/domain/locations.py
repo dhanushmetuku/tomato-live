@@ -235,8 +235,9 @@ async def flag_silent_active_riders(
     *,
     offline_seconds: int,
     now_unix: float | None = None,
+    warned_pairs: set[tuple[str, str]] | None = None,
 ) -> set[str]:
-    """Flag riders who hold active assigned orders while silent beyond offline_seconds."""
+    """Flag riders holding active orders while silent; log warnings once per transition."""
     now = time.time() if now_unix is None else now_unix
     cutoff = now - offline_seconds
 
@@ -258,20 +259,29 @@ async def flag_silent_active_riders(
             if score is None or float(score) < cutoff:
                 flagged.add(rid)
 
-    async with redis.pipeline(transaction=True) as pipe:
-        pipe.delete(RIDERS_SILENT_FLAGGED_KEY)
-        if flagged:
-            pipe.sadd(RIDERS_SILENT_FLAGGED_KEY, *sorted(flagged))
-        await pipe.execute()
+    prev_flagged = {rid for rid, _oid in warned_pairs} if warned_pairs is not None else None
+    if prev_flagged is None or flagged != prev_flagged:
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.delete(RIDERS_SILENT_FLAGGED_KEY)
+            if flagged:
+                pipe.sadd(RIDERS_SILENT_FLAGGED_KEY, *sorted(flagged))
+            await pipe.execute()
 
-    if flagged:
-        for row in rows:
-            rid = str(row["rider_id"])
-            if rid in flagged:
-                logger.warning(
-                    "Silent rider holds active order",
-                    extra={"rider_id": rid, "order_id": str(row["id"])},
-                )
+    current_pairs: set[tuple[str, str]] = {
+        (str(row["rider_id"]), str(row["id"])) for row in rows if str(row["rider_id"]) in flagged
+    }
+    if warned_pairs is not None:
+        to_warn = sorted(current_pairs - warned_pairs)
+        warned_pairs.clear()
+        warned_pairs.update(current_pairs)
+    else:
+        to_warn = sorted(current_pairs)
+
+    for rid, oid in to_warn:
+        logger.warning(
+            "Silent rider holds active order",
+            extra={"rider_id": rid, "order_id": oid},
+        )
     return flagged
 
 

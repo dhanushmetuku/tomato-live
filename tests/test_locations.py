@@ -23,6 +23,7 @@ from app.domain.locations import (
     flag_silent_active_riders,
     order_channel,
     rebuild_rider_order_sets,
+    record_rider_location,
     rider_orders_key,
     sweep_stale_riders,
 )
@@ -330,3 +331,90 @@ async def test_location_ping_does_not_hit_postgres(app_client: AppClientFactory)
             )
         )
         assert all(r.status_code == 200 for r in responses)
+
+
+async def test_silent_rider_warning_deduplicated_across_sweeps(
+    app_client: AppClientFactory,
+    db_pool: asyncpg.Pool,
+    redis_client: Redis,
+) -> None:
+    """Silent-rider warning logs once per transition and re-arms after recovery."""
+    import logging
+
+    captured: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.getMessage() == "Silent rider holds active order":
+                captured.append(record.getMessage())
+
+    handler = _Capture()
+    loc_logger = logging.getLogger("app.domain.locations")
+
+    async with app_client(eval_enabled=True) as (_app, client):
+        actors = await _provision(client, riders=1, restaurants=1, customers=1)
+        rider = actors["riders"][0]
+        cust_h = {"Authorization": f"Bearer {actors['customers'][0]['token']}"}
+        rest_h = {"Authorization": f"Bearer {actors['restaurants'][0]['token']}"}
+        order = (
+            await client.post(
+                "/api/orders",
+                json={
+                    "restaurant_id": actors["restaurants"][0]["id"],
+                    "items": [{"name": "Tea", "quantity": 1, "unit_price": 20}],
+                    "delivery": {"lat": 12.978, "lng": 77.600},
+                },
+                headers={**cust_h, "Idempotency-Key": "fix4-dedup"},
+            )
+        ).json()
+        order_id = order["id"]
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE orders SET payment_status = 'SUCCEEDED' WHERE id = $1::uuid",
+                order_id,
+            )
+        await client.post(
+            f"/api/orders/{order_id}/status", json={"status": "ACCEPTED"}, headers=rest_h
+        )
+        await client.post(
+            f"/api/orders/{order_id}/status", json={"status": "READY"}, headers=rest_h
+        )
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE orders SET rider_id = $1::uuid, status = 'PICKED_UP' WHERE id = $2::uuid",
+                rider["id"],
+                order_id,
+            )
+
+        warned: set[tuple[str, str]] = set()
+        now = time.time()
+        loc_logger.addHandler(handler)
+        try:
+            for _ in range(4):
+                await flag_silent_active_riders(
+                    db_pool,
+                    redis_client,
+                    offline_seconds=60,
+                    now_unix=now,
+                    warned_pairs=warned,
+                )
+            assert len(captured) == 1
+
+            # Recovery clears the pair, so a subsequent silence logs once again.
+            await record_rider_location(
+                redis_client, rider_id=rider["id"], lat=12.9716, lng=77.5946, now_unix=now
+            )
+            captured.clear()
+            await flag_silent_active_riders(
+                db_pool, redis_client, offline_seconds=60, now_unix=now, warned_pairs=warned
+            )
+            assert warned == set()
+            await flag_silent_active_riders(
+                db_pool, redis_client, offline_seconds=60, now_unix=now + 120, warned_pairs=warned
+            )
+            await flag_silent_active_riders(
+                db_pool, redis_client, offline_seconds=60, now_unix=now + 125, warned_pairs=warned
+            )
+            assert len(captured) == 1
+        finally:
+            loc_logger.removeHandler(handler)
