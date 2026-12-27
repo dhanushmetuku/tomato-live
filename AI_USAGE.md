@@ -232,3 +232,17 @@ Honest log of AI-assisted work performed during the build, updated at the end of
   - Verified in Docker against real PostgreSQL 16 (`tomato_test`) and Redis 7 (DB index `1`): `ruff 0.8.6 check .` (`All checks passed!`), `ruff 0.8.6 format --check .` (`60 files already formatted`), `mypy app` (`Success: no issues found in 41 source files`), `pytest -v` (`64 passed in 57.99s`), plus OpenAPI `$ref`/contract assertion script (`dangling_refs: 0`).
 - **What was wrong and fixed:** _(none)_
 - **My review notes:** _(leave blank for human reviewer)_
+
+## Worker Redis heartbeat and `/healthz` check
+
+- **Date:** 2026-12-27
+- **Tool:** Antigravity (Gemini)
+- **What I asked:** As a separate commit, have the worker write a heartbeat to Redis and have `/healthz` report it as a `"worker"` check; test it and ask before redeploying.
+- **What was generated:**
+  - `app/infra/redis_client.py`: `WORKER_HEARTBEAT_KEY` (`worker:heartbeat`), `WORKER_HEARTBEAT_TTL_SECONDS` (`90`), `record_worker_heartbeat`, `clear_worker_heartbeat`, and `check_worker_health`.
+  - `app/worker/main.py`: `_run_heartbeat_loop` writes the Redis heartbeat when Postgres and Redis are healthy; `run_worker` clears it best-effort on clean shutdown.
+  - `app/api/models.py` & `app/api/routes/health.py`: added `"worker"` (`"ok" | "error"`) to `HealthChecks` and `/healthz` (returning `503` with `Retry-After: 5` when missing/expired or Redis is down).
+  - `tests/test_errors_and_health.py`: updated `/healthz` assertions and added tests for missing heartbeat (`503`) and `_run_heartbeat_loop` TTL write + shutdown clear against real PostgreSQL 16 and Redis 7.
+- **What was checked and how:** Verified in Docker against real PostgreSQL 16 (`tomato_test`) and Redis 7 (DB index `1`): `ruff 0.8.6 check --no-cache .` (`All checks passed!`), `ruff 0.8.6 format --no-cache --check .` (`60 files already formatted`), `mypy app` (`Success: no issues found in 41 source files`), `pytest -v` (`66 passed in 56.08s`), and OpenAPI `$ref` check (`dangling_refs: 0`).
+- **What was wrong and fixed:** _(none)_
+- **My review notes:** _(leave blank for human reviewer)_

@@ -7,9 +7,17 @@ import logging
 import signal
 import sys
 
+import asyncpg
+from redis.asyncio import Redis
+
 from app.config import load_settings
 from app.infra.db import check_db_health, create_pool
-from app.infra.redis_client import check_redis_health, create_redis
+from app.infra.redis_client import (
+    check_redis_health,
+    clear_worker_heartbeat,
+    create_redis,
+    record_worker_heartbeat,
+)
 from app.logging_config import configure_logging
 from app.worker.sweeps import (
     run_dispatch_loop,
@@ -23,17 +31,25 @@ logger = logging.getLogger(__name__)
 _HEARTBEAT_INTERVAL_SECONDS = 30.0
 
 
-async def _run_heartbeat_loop(pool: object, redis: object, stop_event: asyncio.Event) -> None:
+async def _run_heartbeat_loop(
+    pool: asyncpg.Pool,
+    redis: Redis,
+    stop_event: asyncio.Event,
+) -> None:
     while not stop_event.is_set():
         pg_ok, redis_ok = await asyncio.gather(
-            check_db_health(pool),  # type: ignore[arg-type]
-            check_redis_health(redis),  # type: ignore[arg-type]
+            check_db_health(pool),
+            check_redis_health(redis),
         )
+        heartbeat_ok = False
+        if pg_ok and redis_ok:
+            heartbeat_ok = await record_worker_heartbeat(redis)
         logger.info(
             "worker_heartbeat",
             extra={
                 "postgres": "ok" if pg_ok else "error",
                 "redis": "ok" if redis_ok else "error",
+                "heartbeat_written": heartbeat_ok,
             },
         )
         try:
@@ -78,6 +94,7 @@ async def run_worker() -> None:
     try:
         await asyncio.gather(*tasks)
     finally:
+        await clear_worker_heartbeat(redis)
         await redis.aclose()
         await pool.close()
         logger.info("Worker stopped")

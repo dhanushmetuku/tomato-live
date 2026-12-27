@@ -175,6 +175,7 @@ class HealthChecks(BaseModel):
 
     postgres: Literal["ok", "error"]
     redis: Literal["ok", "error"]
+    worker: Literal["ok", "error"]
 
 
 class HealthResponse(BaseModel):

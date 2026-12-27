@@ -2,7 +2,7 @@
 
 Order dispatch and live tracking backend for high-throughput city delivery (50,000 orders/day in one city). Built with Python 3.12, FastAPI, Pydantic v2, PostgreSQL 16 (`asyncpg`, explicit SQL), and Redis 7.
 
-> **Current stage:** Phases 1–10 complete — all mandatory (`M1`–`M7`), good-to-have (`G1`–`G2`), and bonus (`B1`–`B3`) features implemented and verified against real PostgreSQL 16 and Redis 7 (`64 passed`, `ruff==0.8.6` clean, `mypy` clean, `scripts/simulate.py --load` exit `0`).
+> **Current stage:** Phases 1–10 complete — all mandatory (`M1`–`M7`), good-to-have (`G1`–`G2`), and bonus (`B1`–`B3`) features implemented and verified against real PostgreSQL 16 and Redis 7 (`66 passed`, `ruff==0.8.6` clean, `mypy` clean, `scripts/simulate.py --load` exit `0`).
 
 ## Live URL
 
@@ -109,7 +109,7 @@ Demo seeding (`SEED_DEMO=true`) creates these accounts using passwords supplied 
 
 ## Feature status
 
-Every `Done` row is backed by passing tests against real PostgreSQL 16 and Redis 7 (`pytest -v`: `64 passed`).
+Every `Done` row is backed by passing tests against real PostgreSQL 16 and Redis 7 (`pytest -v`: `66 passed`).
 
 | ID | Feature | Status | Proof |
 |---|---|---|---|
