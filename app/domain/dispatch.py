@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,7 +16,7 @@ from app.config import Settings
 from app.domain.batching import OrderRoutePoints, evaluate_batch_plan
 from app.domain.locations import RIDERS_GEO_KEY, find_nearby_online_riders
 from app.domain.orders import OrderEventSnapshot, fetch_order_event_snapshot
-from app.domain.surge import get_surge_state, rank_surge_candidates
+from app.domain.surge import SurgeState, get_surge_state, rank_surge_candidates
 from app.errors import AppError
 from app.infra.db import run_with_tx_retry
 from app.logging_config import offer_id_var, order_id_var, rider_id_var
@@ -359,15 +360,39 @@ async def _try_batch_reserve(
     return await _try_reserve_candidate(conn, [rid for _detour, rid in compatible])
 
 
+class SurgeCache:
+    """Short-lived per-worker cache to avoid scanning riders on every job during a burst."""
+
+    def __init__(self, ttl_seconds: float = 1.0) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._cached_at = 0.0
+        self._state: SurgeState | None = None
+
+    async def get(self, conn: asyncpg.Connection, settings: Settings) -> SurgeState:
+        now = time.monotonic()
+        if self._state is not None and (now - self._cached_at) < self._ttl_seconds:
+            return self._state
+        state = await get_surge_state(conn, settings)
+        self._state = state
+        self._cached_at = now
+        return state
+
+
 async def process_next_dispatch_job(
     pool: asyncpg.Pool,
     redis: Redis,
     settings: Settings,
+    *,
+    surge_cache: SurgeCache | None = None,
 ) -> bool:
     """Claim and process one ready dispatch job (lock order: job -> order -> offer -> rider)."""
 
     async def _op(conn: asyncpg.Connection) -> tuple[bool, dict[str, object] | None]:
-        surge = await get_surge_state(conn, settings)
+        surge = (
+            await surge_cache.get(conn, settings)
+            if surge_cache is not None
+            else await get_surge_state(conn, settings)
+        )
         if surge.active:
             job = await conn.fetchrow(
                 """
@@ -555,7 +580,23 @@ async def process_next_dispatch_job(
             "surge_active": surge.active,
         }
 
-    worked, log_info = await run_with_tx_retry(pool, _op)
+    # Skip transaction and surge scans completely when no dispatch job is due.
+    async with pool.acquire() as check_conn:
+        has_due = await check_conn.fetchval(
+            "SELECT 1 FROM jobs WHERE kind = 'dispatch' AND run_at <= now() LIMIT 1"
+        )
+        if has_due is None:
+            return False
+
+        for attempt in range(1, 4):
+            try:
+                async with check_conn.transaction():
+                    worked, log_info = await _op(check_conn)
+                break
+            except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError):
+                if attempt >= 3:
+                    raise
+                logger.warning("Retrying transaction after conflict", extra={"attempt": attempt})
     if log_info is not None:
         event_name = str(log_info.pop("event"))
         logger.info(event_name, extra=log_info)

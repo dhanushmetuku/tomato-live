@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 import asyncpg
 import httpx
+import pytest
 from fastapi import FastAPI
 from redis.asyncio import Redis
 
@@ -494,3 +495,28 @@ async def test_batching_assigns_second_compatible_order_and_stores_stops(
                 rider_batched["id"],
             )
             assert load == 2
+
+
+async def test_dispatch_skips_surge_state_when_jobs_empty(
+    db_pool: asyncpg.Pool,
+    redis_client: Redis,
+    make_settings: SettingsFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Idle dispatch checks must not call get_surge_state or scan riders when no job is due."""
+    from app.domain import dispatch as dispatch_mod
+
+    settings = make_settings(surge_enabled=True)
+    surge_calls = 0
+    orig_get_surge = dispatch_mod.get_surge_state
+
+    async def _counting_surge(conn: asyncpg.Connection, cfg: Settings) -> object:
+        nonlocal surge_calls
+        surge_calls += 1
+        return await orig_get_surge(conn, cfg)
+
+    monkeypatch.setattr(dispatch_mod, "get_surge_state", _counting_surge)
+
+    for _ in range(5):
+        assert await process_next_dispatch_job(db_pool, redis_client, settings) is False
+    assert surge_calls == 0

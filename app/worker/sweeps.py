@@ -9,7 +9,7 @@ import asyncpg
 from redis.asyncio import Redis
 
 from app.config import Settings
-from app.domain.dispatch import expire_overdue_offers, process_next_dispatch_job
+from app.domain.dispatch import SurgeCache, expire_overdue_offers, process_next_dispatch_job
 from app.domain.locations import (
     flag_silent_active_riders,
     rebuild_rider_order_sets,
@@ -27,10 +27,16 @@ async def run_dispatch_loop(
 ) -> None:
     """Drain ready dispatch jobs continuously, sleeping poll interval only when idle."""
     idle_sleep = settings.dispatch_poll_interval_ms / 1000.0
+    surge_cache = SurgeCache(ttl_seconds=1.0)
     while not stop_event.is_set():
         did_work = False
         try:
-            did_work = await process_next_dispatch_job(pool, redis, settings)
+            did_work = await process_next_dispatch_job(
+                pool,
+                redis,
+                settings,
+                surge_cache=surge_cache,
+            )
         except Exception:
             logger.exception("Dispatch job processing failed")
         if did_work and not stop_event.is_set():
