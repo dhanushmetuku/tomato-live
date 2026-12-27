@@ -55,6 +55,7 @@ Matches `.env.example` exactly:
 | `DATABASE_URL` | `postgresql://...` | PostgreSQL connection URL used by `api`, `worker`, and scripts |
 | `DB_POOL_MIN_SIZE` | `2` | Minimum `asyncpg` pool connections |
 | `DB_POOL_MAX_SIZE` | `20` | Maximum `asyncpg` pool connections |
+| `DB_POOL_ACQUIRE_TIMEOUT_MS` | `3000` | Maximum wait to acquire a pooled DB connection before returning `503` |
 | `DB_STATEMENT_TIMEOUT_MS` | `5000` | Per-statement PostgreSQL timeout (ms) |
 | `DB_LOCK_TIMEOUT_MS` | `3000` | Per-lock wait PostgreSQL timeout (ms) |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis 7 connection URL |

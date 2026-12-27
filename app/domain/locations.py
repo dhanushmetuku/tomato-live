@@ -14,6 +14,7 @@ import asyncpg
 from redis.asyncio import Redis
 
 from app.errors import AppError
+from app.infra.db import acquire_connection
 from app.logging_config import rider_id_var
 
 logger = logging.getLogger(__name__)
@@ -241,7 +242,7 @@ async def flag_silent_active_riders(
     now = time.time() if now_unix is None else now_unix
     cutoff = now - offline_seconds
 
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         rows = await conn.fetch(
             """
             SELECT id, rider_id
@@ -287,7 +288,7 @@ async def flag_silent_active_riders(
 
 async def rebuild_rider_order_sets(pool: asyncpg.Pool, redis: Redis) -> int:
     """Reconcile Redis rider:{id}:orders sets with active assigned orders in PostgreSQL."""
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         rows = await conn.fetch(
             """
             SELECT rider_id, id

@@ -18,7 +18,7 @@ from app.domain.locations import RIDERS_GEO_KEY, find_nearby_online_riders
 from app.domain.orders import OrderEventSnapshot, fetch_order_event_snapshot
 from app.domain.surge import SurgeState, get_surge_state, rank_surge_candidates
 from app.errors import AppError
-from app.infra.db import run_with_tx_retry
+from app.infra.db import acquire_connection, run_with_tx_retry
 from app.logging_config import offer_id_var, order_id_var, rider_id_var
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ class AcceptedOffer:
 
 async def list_pending_offers(pool: asyncpg.Pool, *, rider_id: str) -> list[OfferItem]:
     """Return only PENDING and unexpired offers for the given rider."""
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         rows = await conn.fetch(
             """
             SELECT id, order_id
@@ -581,7 +581,7 @@ async def process_next_dispatch_job(
         }
 
     # Skip transaction and surge scans completely when no dispatch job is due.
-    async with pool.acquire() as check_conn:
+    async with acquire_connection(pool) as check_conn:
         has_due = await check_conn.fetchval(
             "SELECT 1 FROM jobs WHERE kind = 'dispatch' AND run_at <= now() LIMIT 1"
         )
@@ -605,7 +605,7 @@ async def process_next_dispatch_job(
 
 async def expire_overdue_offers(pool: asyncpg.Pool, *, batch_size: int = 100) -> int:
     """Expire overdue PENDING offers, free reserved load, and requeue dispatch jobs."""
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         candidates = await conn.fetch(
             """
             SELECT id, order_id

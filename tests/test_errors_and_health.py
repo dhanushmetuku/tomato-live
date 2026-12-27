@@ -156,3 +156,26 @@ async def test_unexpected_exception_preserves_error_shape_and_request_id(
         _assert_error_shape(body, "INTERNAL_ERROR")
         assert body["request_id"] == "req-500-check"
         assert resp.headers["x-request-id"] == "req-500-check"
+
+
+async def test_pool_acquire_timeout_returns_503_with_retry_after(
+    app_client: AppClientFactory,
+) -> None:
+    """Exhausted DB pool must fail fast with 503, Retry-After, and ErrorResponse."""
+    async with app_client(
+        db_pool_min_size=1,
+        db_pool_max_size=1,
+        db_pool_acquire_timeout_ms=150,
+    ) as (app, client):
+        async with app.state.db_pool.acquire():
+            resp = await asyncio.wait_for(
+                client.post(
+                    "/api/auth/login",
+                    json={"email": "busy@example.com", "password": "not-used-password"},
+                ),
+                timeout=2.0,
+            )
+        assert resp.status_code == 503
+        assert resp.headers.get("retry-after") == "5"
+        body = resp.json()
+        _assert_error_shape(body, "DEPENDENCY_UNAVAILABLE")

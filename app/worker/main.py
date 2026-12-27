@@ -11,7 +11,7 @@ import asyncpg
 from redis.asyncio import Redis
 
 from app.config import load_settings
-from app.infra.db import check_db_health, create_pool
+from app.infra.db import check_db_health, close_pool, create_pool
 from app.infra.redis_client import (
     check_redis_health,
     clear_worker_heartbeat,
@@ -96,7 +96,7 @@ async def run_worker() -> None:
     finally:
         await clear_worker_heartbeat(redis)
         await redis.aclose()
-        await pool.close()
+        await close_pool(pool)
         logger.info("Worker stopped")
 
 

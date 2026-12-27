@@ -10,6 +10,7 @@ import asyncpg
 
 from app.config import Settings
 from app.errors import AppError
+from app.infra.db import acquire_connection
 from app.infra.security import create_access_token
 
 MAX_EVAL_ACTORS = 1000
@@ -100,7 +101,7 @@ async def create_eval_actors(
     rest_lats = [c[0] for c in rest_coords]
     rest_lngs = [c[1] for c in rest_coords]
 
-    async with pool.acquire() as conn, conn.transaction():
+    async with acquire_connection(pool) as conn, conn.transaction():
         if user_ids:
             await conn.execute(
                 """

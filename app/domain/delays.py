@@ -13,6 +13,7 @@ from redis.asyncio import Redis
 from app.domain.eta import compute_eta
 from app.domain.locations import RIDERS_GEO_KEY, RIDERS_SILENT_FLAGGED_KEY
 from app.domain.orders import OrderStatus, PaymentStatus
+from app.infra.db import acquire_connection
 
 DelayReason = Literal[
     "PAYMENT_PENDING",
@@ -117,7 +118,7 @@ async def list_delays_for_ops(
     avg_speed_kmh: float,
 ) -> dict[str, object]:
     """Return counts and order lists grouped by canonical delay reason for ops."""
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         rows = await conn.fetch(
             """
             SELECT

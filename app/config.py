@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     database_url: str
     db_pool_min_size: int = Field(default=2, ge=1)
     db_pool_max_size: int = Field(default=20, ge=1)
+    db_pool_acquire_timeout_ms: int = Field(default=3000, ge=100)
     db_statement_timeout_ms: int = Field(default=5000, ge=100)
     db_lock_timeout_ms: int = Field(default=3000, ge=100)
 

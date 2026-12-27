@@ -12,6 +12,7 @@ from redis.asyncio import Redis
 from app.config import Settings
 from app.domain.locations import RIDERS_SEEN_KEY, RIDERS_SILENT_FLAGGED_KEY
 from app.domain.surge import compute_surge_state
+from app.infra.db import acquire_connection
 
 
 async def collect_admin_metrics(
@@ -21,7 +22,7 @@ async def collect_admin_metrics(
     settings: Settings,
 ) -> dict[str, object]:
     """Gather dispatch queue depth, offer counts, online riders, surge state, and order counts."""
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         queue_depth = int(
             await conn.fetchval("SELECT count(*) FROM jobs WHERE kind = 'dispatch'") or 0
         )

@@ -4,18 +4,50 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TypeVar
 
 import asyncpg
 
 from app.config import Settings
+from app.errors import AppError
 
 logger = logging.getLogger(__name__)
 
 _MIGRATION_ADVISORY_LOCK_KEY = 726492011
+_DEFAULT_ACQUIRE_TIMEOUT_SECONDS = 3.0
+_POOL_ACQUIRE_TIMEOUTS: dict[int, float] = {}
 _T = TypeVar("_T")
+
+
+@asynccontextmanager
+async def acquire_connection(
+    pool: asyncpg.Pool,
+    *,
+    acquire_timeout_seconds: float | None = None,
+) -> AsyncIterator[asyncpg.Connection]:
+    """Acquire a pooled connection with bounded wait, returning 503 on exhaustion."""
+    resolved_timeout = (
+        acquire_timeout_seconds
+        if acquire_timeout_seconds is not None
+        else _POOL_ACQUIRE_TIMEOUTS.get(id(pool), _DEFAULT_ACQUIRE_TIMEOUT_SECONDS)
+    )
+    ctx = pool.acquire(timeout=resolved_timeout)
+    try:
+        conn = await ctx.__aenter__()
+    except (TimeoutError, asyncpg.TooManyConnectionsError) as exc:
+        raise AppError(
+            503,
+            "DEPENDENCY_UNAVAILABLE",
+            "Database connection pool is busy; please retry",
+            headers={"Retry-After": "5"},
+        ) from exc
+    try:
+        yield conn
+    finally:
+        await ctx.__aexit__(None, None, None)
 
 
 async def run_with_tx_retry(
@@ -27,7 +59,7 @@ async def run_with_tx_retry(
     """Execute a transactional DB operation, retrying transient deadlock/serialization errors."""
     for attempt in range(1, max_attempts + 1):
         try:
-            async with pool.acquire() as conn, conn.transaction():
+            async with acquire_connection(pool) as conn, conn.transaction():
                 return await operation(conn)
         except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError):
             if attempt >= max_attempts:
@@ -38,8 +70,8 @@ async def run_with_tx_retry(
 
 
 async def create_pool(settings: Settings) -> asyncpg.Pool:
-    """Create a bounded asyncpg connection pool with statement and lock timeouts."""
-    return await asyncpg.create_pool(
+    """Create a bounded asyncpg connection pool with acquire, statement, and lock timeouts."""
+    pool = await asyncpg.create_pool(
         dsn=settings.database_url,
         min_size=settings.db_pool_min_size,
         max_size=settings.db_pool_max_size,
@@ -50,6 +82,14 @@ async def create_pool(settings: Settings) -> asyncpg.Pool:
             "timezone": "UTC",
         },
     )
+    _POOL_ACQUIRE_TIMEOUTS[id(pool)] = settings.db_pool_acquire_timeout_ms / 1000.0
+    return pool
+
+
+async def close_pool(pool: asyncpg.Pool) -> None:
+    """Close an asyncpg pool and forget its registered acquire timeout."""
+    _POOL_ACQUIRE_TIMEOUTS.pop(id(pool), None)
+    await pool.close()
 
 
 async def check_db_health(pool: asyncpg.Pool) -> bool:

@@ -18,6 +18,7 @@ from app.domain.eta import EtaResult, compute_eta
 from app.domain.locations import RIDERS_GEO_KEY, RIDERS_SILENT_FLAGGED_KEY
 from app.domain.orders import OrderStatus, PaymentStatus
 from app.errors import AppError
+from app.infra.db import acquire_connection
 from app.infra.llm import run_tool_calling_chat
 from app.logging_config import order_id_var
 
@@ -185,7 +186,7 @@ async def _load_customer_order_facts(
     order_id: str | None,
     avg_speed_kmh: float,
 ) -> SupportOrderFacts:
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         if order_id is None:
             row = await conn.fetchrow(
                 """

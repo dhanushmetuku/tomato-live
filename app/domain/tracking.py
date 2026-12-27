@@ -23,6 +23,7 @@ from app.domain.orders import (
     fetch_order_event_snapshot,
 )
 from app.errors import AppError
+from app.infra.db import acquire_connection
 from app.infra.security import TokenClaims
 
 TERMINAL_STATUSES: frozenset[str] = frozenset({"DELIVERED", "CANCELLED"})
@@ -151,7 +152,7 @@ async def load_tracking_context(
     actor: TokenClaims | None = None,
 ) -> TrackingContext:
     """Read order state briefly from Postgres and rider coords from Redis (releases conn)."""
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         snapshot = await fetch_order_event_snapshot(conn, order_id)
 
     if snapshot is None:

@@ -11,7 +11,7 @@ from typing import Any, Literal, cast
 import asyncpg
 
 from app.errors import AppError
-from app.infra.db import run_with_tx_retry
+from app.infra.db import acquire_connection, run_with_tx_retry
 from app.infra.security import Role, TokenClaims
 from app.logging_config import order_id_var
 
@@ -391,7 +391,7 @@ async def get_order(
     actor: TokenClaims,
 ) -> OrderRecord:
     """Fetch a single order if the caller is authorized to view it."""
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         row = await conn.fetchrow(
             """
             SELECT

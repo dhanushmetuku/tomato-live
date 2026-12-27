@@ -10,6 +10,7 @@ import asyncpg
 
 from app.config import Settings
 from app.errors import AppError
+from app.infra.db import acquire_connection
 from app.infra.security import (
     Role,
     create_access_token,
@@ -82,7 +83,7 @@ async def register_user(
     typed_role = cast(Role, role)
 
     try:
-        async with pool.acquire() as conn, conn.transaction():
+        async with acquire_connection(pool) as conn, conn.transaction():
             user_id = await conn.fetchval(
                 """
                 INSERT INTO users (role, email, password_hash)
@@ -163,7 +164,7 @@ async def login_user(
     """Authenticate an existing account and return a signed bearer JWT."""
     normalized_email = _normalize_email(email)
 
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         row = await conn.fetchrow(
             """
             SELECT
@@ -230,7 +231,7 @@ async def login_user(
 
 async def get_user_profile(pool: asyncpg.Pool, user_id: str) -> UserProfile:
     """Fetch the current user profile from PostgreSQL."""
-    async with pool.acquire() as conn:
+    async with acquire_connection(pool) as conn:
         row = await conn.fetchrow(
             """
             SELECT
@@ -341,7 +342,7 @@ async def seed_admin_if_configured(pool: asyncpg.Pool, settings: Settings) -> bo
     if not email or not password:
         return False
 
-    async with pool.acquire() as conn, conn.transaction():
+    async with acquire_connection(pool) as conn, conn.transaction():
         created = await _ensure_account(
             conn,
             email=email,
@@ -368,7 +369,7 @@ async def seed_demo_actors(pool: asyncpg.Pool, settings: Settings) -> dict[str, 
         raise ValueError(f"SEED_DEMO=true requires env vars: {', '.join(missing)}")
 
     results: dict[str, bool] = {}
-    async with pool.acquire() as conn, conn.transaction():
+    async with acquire_connection(pool) as conn, conn.transaction():
         results["customer"] = await _ensure_account(
             conn,
             email=settings.demo_customer_email,

@@ -20,7 +20,7 @@ from app.api.routes import eval as eval_routes
 from app.config import Settings, load_settings
 from app.domain.auth import seed_admin_if_configured, seed_demo_actors
 from app.errors import register_exception_handlers
-from app.infra.db import create_pool
+from app.infra.db import close_pool, create_pool
 from app.infra.redis_client import create_redis
 from app.logging_config import configure_logging, request_id_var
 
@@ -54,7 +54,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             await redis.aclose()
-            await pool.close()
+            await close_pool(pool)
             logger.info("API shutdown complete")
 
     fastapi_app = FastAPI(
