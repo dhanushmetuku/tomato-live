@@ -88,16 +88,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request_id_var.reset(token)
 
         response.headers["X-Request-ID"] = req_id
-        logger.info(
-            "http_request",
-            extra={
-                "request_id": req_id,
-                "method": request.method,
-                "path": request.url.path,
-                "status_code": response.status_code,
-                "duration_ms": duration_ms,
-            },
-        )
+        # Skip repetitive 200 readiness probe logs to cut idle I/O and CPU overhead.
+        if not (request.url.path == "/healthz" and response.status_code == 200):
+            logger.info(
+                "http_request",
+                extra={
+                    "request_id": req_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": response.status_code,
+                    "duration_ms": duration_ms,
+                },
+            )
         return response
 
     @fastapi_app.get("/", include_in_schema=False)

@@ -16,22 +16,22 @@ from app.infra.security import Role, TokenClaims, decode_access_token
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def get_settings(request: Request) -> Settings:
+async def get_settings(request: Request) -> Settings:
     """Return application settings attached during lifespan."""
     return request.app.state.settings  # type: ignore[no-any-return]
 
 
-def get_db_pool(request: Request) -> asyncpg.Pool:
+async def get_db_pool(request: Request) -> asyncpg.Pool:
     """Return the shared asyncpg pool attached during lifespan."""
     return request.app.state.db_pool  # type: ignore[no-any-return]
 
 
-def get_redis(request: Request) -> Redis:
+async def get_redis(request: Request) -> Redis:
     """Return the shared async Redis client attached during lifespan."""
     return request.app.state.redis  # type: ignore[no-any-return]
 
 
-def get_current_actor(
+async def get_current_actor(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
     settings: Settings = Depends(get_settings),
 ) -> TokenClaims:
