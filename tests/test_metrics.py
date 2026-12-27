@@ -66,7 +66,7 @@ async def test_admin_metrics_auth_and_counts(app_client: AppClientFactory) -> No
         body = resp.json()
         assert body["online_riders"] == 1
         assert body["total_riders"] == 2
-        assert body["free_rider_slots"] == 4
+        assert body["free_rider_slots"] == 2
         assert body["queue_depth"] == 0
         assert body["offers_pending"] == 0
         assert body["offers_accepted"] == 0

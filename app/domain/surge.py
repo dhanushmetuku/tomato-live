@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 
 import asyncpg
+from redis.asyncio import Redis
 
 from app.config import Settings
+from app.domain.locations import get_online_rider_ids
 
 
 @dataclass(frozen=True)
@@ -68,17 +71,55 @@ def compute_surge_state(
     )
 
 
-async def get_surge_state(conn: asyncpg.Connection, settings: Settings) -> SurgeState:
-    """Query waiting READY order count and free rider slots to determine surge state."""
+def _valid_uuid_strings(raw_ids: list[str]) -> list[str]:
+    valid: list[str] = []
+    for raw in raw_ids:
+        try:
+            uuid.UUID(raw)
+        except ValueError:
+            continue
+        valid.append(raw)
+    return valid
+
+
+async def fetch_free_rider_slots(
+    conn: asyncpg.Connection,
+    online_rider_ids: list[str],
+) -> int:
+    """Sum spare (capacity - load) strictly across riders currently online in Redis."""
+    valid_ids = _valid_uuid_strings(online_rider_ids)
+    if not valid_ids:
+        return 0
+    return int(
+        await conn.fetchval(
+            """
+            SELECT COALESCE(SUM(capacity - load), 0)
+            FROM riders
+            WHERE id = ANY($1::uuid[])
+            """,
+            valid_ids,
+        )
+        or 0
+    )
+
+
+async def get_surge_state(
+    conn: asyncpg.Connection,
+    redis: Redis,
+    settings: Settings,
+) -> SurgeState:
+    """Query waiting READY orders and online free rider slots to determine surge state."""
+    online_rider_ids = await get_online_rider_ids(
+        redis,
+        offline_seconds=settings.rider_offline_seconds,
+    )
     waiting = int(
         await conn.fetchval(
             "SELECT count(*) FROM orders WHERE status = 'READY' AND rider_id IS NULL"
         )
         or 0
     )
-    free_slots = int(
-        await conn.fetchval("SELECT COALESCE(SUM(capacity - load), 0) FROM riders") or 0
-    )
+    free_slots = await fetch_free_rider_slots(conn, online_rider_ids)
     return compute_surge_state(
         waiting_ready_orders=waiting,
         free_rider_slots=free_slots,

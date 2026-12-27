@@ -125,6 +125,22 @@ async def record_rider_location(
     )
 
 
+async def get_online_rider_ids(
+    redis: Redis,
+    *,
+    offline_seconds: int,
+    now_unix: float | None = None,
+) -> list[str]:
+    """Return rider IDs seen within offline_seconds from Redis."""
+    now = time.time() if now_unix is None else now_unix
+    cutoff = now - offline_seconds
+    raw = await cast(
+        Awaitable[list[str]],
+        redis.zrangebyscore(RIDERS_SEEN_KEY, cutoff, "+inf"),
+    )
+    return [str(rid) for rid in raw]
+
+
 async def find_nearby_online_riders(
     redis: Redis,
     *,

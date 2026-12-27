@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Awaitable
 from typing import cast
 
@@ -10,8 +9,8 @@ import asyncpg
 from redis.asyncio import Redis
 
 from app.config import Settings
-from app.domain.locations import RIDERS_SEEN_KEY, RIDERS_SILENT_FLAGGED_KEY
-from app.domain.surge import compute_surge_state
+from app.domain.locations import RIDERS_SILENT_FLAGGED_KEY, get_online_rider_ids
+from app.domain.surge import compute_surge_state, fetch_free_rider_slots
 from app.infra.db import acquire_connection
 
 
@@ -22,6 +21,12 @@ async def collect_admin_metrics(
     settings: Settings,
 ) -> dict[str, object]:
     """Gather dispatch queue depth, offer counts, online riders, surge state, and order counts."""
+    online_rider_ids = await get_online_rider_ids(
+        redis,
+        offline_seconds=settings.rider_offline_seconds,
+    )
+    silent_flagged_riders = int(await cast(Awaitable[int], redis.scard(RIDERS_SILENT_FLAGGED_KEY)))
+
     async with acquire_connection(pool) as conn:
         queue_depth = int(
             await conn.fetchval("SELECT count(*) FROM jobs WHERE kind = 'dispatch'") or 0
@@ -50,23 +55,13 @@ async def collect_admin_metrics(
             GROUP BY status
             """
         )
-        rider_stats = await conn.fetchrow(
-            """
-            SELECT
-                count(*) AS total_riders,
-                COALESCE(SUM(capacity - load), 0) AS free_rider_slots
-            FROM riders
-            """
-        )
+        total_riders = int(await conn.fetchval("SELECT count(*) FROM riders") or 0)
+        free_rider_slots = await fetch_free_rider_slots(conn, online_rider_ids)
         status_rows = await conn.fetch("SELECT status, count(*) AS cnt FROM orders GROUP BY status")
 
-    cutoff = time.time() - settings.rider_offline_seconds
-    online_riders = int(await cast(Awaitable[int], redis.zcount(RIDERS_SEEN_KEY, cutoff, "+inf")))
-    silent_flagged_riders = int(await cast(Awaitable[int], redis.scard(RIDERS_SILENT_FLAGGED_KEY)))
-
+    online_riders = len(online_rider_ids)
     offer_counts = {str(row["status"]): int(row["cnt"]) for row in offer_rows}
     orders_by_status = {str(row["status"]): int(row["cnt"]) for row in status_rows}
-    free_rider_slots = int(rider_stats["free_rider_slots"]) if rider_stats is not None else 0
     surge = compute_surge_state(
         waiting_ready_orders=waiting_ready_orders,
         free_rider_slots=free_rider_slots,
@@ -83,7 +78,7 @@ async def collect_admin_metrics(
         "offers_expired": offer_counts.get("EXPIRED", 0),
         "online_riders": online_riders,
         "silent_flagged_riders": silent_flagged_riders,
-        "total_riders": int(rider_stats["total_riders"]) if rider_stats is not None else 0,
+        "total_riders": total_riders,
         "free_rider_slots": free_rider_slots,
         "orders_by_status": orders_by_status,
         "surge": surge.to_dict(),

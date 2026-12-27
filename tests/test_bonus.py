@@ -510,13 +510,98 @@ async def test_dispatch_skips_surge_state_when_jobs_empty(
     surge_calls = 0
     orig_get_surge = dispatch_mod.get_surge_state
 
-    async def _counting_surge(conn: asyncpg.Connection, cfg: Settings) -> object:
+    async def _counting_surge(conn: asyncpg.Connection, rds: Redis, cfg: Settings) -> object:
         nonlocal surge_calls
         surge_calls += 1
-        return await orig_get_surge(conn, cfg)
+        return await orig_get_surge(conn, rds, cfg)
 
     monkeypatch.setattr(dispatch_mod, "get_surge_state", _counting_surge)
 
     for _ in range(5):
         assert await process_next_dispatch_job(db_pool, redis_client, settings) is False
     assert surge_calls == 0
+
+
+async def test_surge_ignores_offline_and_stale_riders(
+    app_client: AppClientFactory,
+    make_settings: SettingsFactory,
+    db_pool: asyncpg.Pool,
+    redis_client: Redis,
+) -> None:
+    """Offline and >60s-stale riders must not inflate free_rider_slots or suppress surge."""
+    from app.domain.locations import RIDERS_SEEN_KEY
+    from app.domain.surge import get_surge_state
+
+    secret = secrets.token_hex(16)
+    admin_email = "surge-offline-admin@example.com"
+    admin_pw = secrets.token_urlsafe(12)
+    settings = make_settings(
+        surge_enabled=True,
+        surge_ratio_threshold=0.5,
+        surge_radius_multiplier=1.5,
+        dispatch_radius_km=5.0,
+    )
+    async with app_client(
+        eval_enabled=True,
+        payment_webhook_secret=secret,
+        admin_email=admin_email,
+        admin_password=admin_pw,
+        surge_enabled=True,
+        surge_ratio_threshold=0.5,
+        surge_radius_multiplier=1.5,
+        dispatch_radius_km=5.0,
+    ) as (_app, client):
+        actors = (
+            await client.post(
+                "/api/eval/actors",
+                json={
+                    "riders": 4,
+                    "restaurants": 1,
+                    "customers": 1,
+                    "near": {"lat": 12.9716, "lng": 77.5946},
+                    "rider_capacity": 2,
+                },
+            )
+        ).json()
+        rest = actors["restaurants"][0]
+        cust = actors["customers"][0]
+        stale_rider = actors["riders"][0]
+        await redis_client.zadd(RIDERS_SEEN_KEY, {stale_rider["id"]: time.time() - 61})
+
+        await _make_ready_order(
+            client,
+            secret,
+            rest_id=rest["id"],
+            rest_token=rest["token"],
+            cust_token=cust["token"],
+            drop_lat=12.98,
+            drop_lng=77.60,
+        )
+
+        admin_token = (
+            await client.post(
+                "/api/auth/login",
+                json={"email": admin_email, "password": admin_pw},
+            )
+        ).json()["token"]
+        metrics = (
+            await client.get(
+                "/api/admin/metrics",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        ).json()
+        assert metrics["online_riders"] == 0
+        assert metrics["total_riders"] == 4
+        assert metrics["free_rider_slots"] == 0
+        assert metrics["surge"]["waiting_ready_orders"] == 1
+        assert metrics["surge"]["free_rider_slots"] == 0
+        assert metrics["surge"]["active"] is True
+        assert metrics["surge"]["ratio"] is None
+        assert metrics["surge"]["effective_radius_km"] == 7.5
+
+        async with db_pool.acquire() as conn:
+            surge = await get_surge_state(conn, redis_client, settings)
+        assert surge.free_rider_slots == 0
+        assert surge.active is True
+        assert surge.ratio is None
+        assert surge.effective_radius_km == 7.5

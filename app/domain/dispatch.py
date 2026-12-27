@@ -368,11 +368,11 @@ class SurgeCache:
         self._cached_at = 0.0
         self._state: SurgeState | None = None
 
-    async def get(self, conn: asyncpg.Connection, settings: Settings) -> SurgeState:
+    async def get(self, conn: asyncpg.Connection, redis: Redis, settings: Settings) -> SurgeState:
         now = time.monotonic()
         if self._state is not None and (now - self._cached_at) < self._ttl_seconds:
             return self._state
-        state = await get_surge_state(conn, settings)
+        state = await get_surge_state(conn, redis, settings)
         self._state = state
         self._cached_at = now
         return state
@@ -389,9 +389,9 @@ async def process_next_dispatch_job(
 
     async def _op(conn: asyncpg.Connection) -> tuple[bool, dict[str, object] | None]:
         surge = (
-            await surge_cache.get(conn, settings)
+            await surge_cache.get(conn, redis, settings)
             if surge_cache is not None
-            else await get_surge_state(conn, settings)
+            else await get_surge_state(conn, redis, settings)
         )
         if surge.active:
             job = await conn.fetchrow(
