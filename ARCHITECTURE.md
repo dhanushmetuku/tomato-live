@@ -2,7 +2,9 @@
 
 Food order dispatch and live tracking backend designed for 50,000 orders/day in one city. Correctness under concurrency is enforced in PostgreSQL 16; high-frequency telemetry and fan-out live in Redis 7.
 
-## 1. Component Architecture
+## 1. Component Architecture (Two-VM Live Topology)
+
+On Oracle Cloud Always Free (Topology B, \$0/month), the single codebase runs split across two `VM.Standard.E2.1.Micro` VMs inside one private VCN — see [docs/DEPLOY_ORACLE.md](docs/DEPLOY_ORACLE.md) for setup and the optional single-VM `A1.Flex` layout.
 
 ```mermaid
 flowchart LR
@@ -11,29 +13,43 @@ flowchart LR
     Rider["Rider"]
     Pay["Payment Provider"]
     Admin["Ops / Admin"]
+    LLM["OpenAI-compatible LLM (optional)"]
 
-    subgraph Deployable["One Codebase (two process types)"]
-        API["api (FastAPI + uvicorn)"]
-        Worker["worker (async loops)"]
+    subgraph VM1["VM 1: Edge (docker-compose.edge.yml)"]
+        Caddy["caddy:2-alpine (:80/:443, flush_interval -1, keepalive 30s)"]
+        API["api (FastAPI + uvicorn --timeout-keep-alive 75, pool 1..15)"]
     end
 
-    PG[("PostgreSQL 16\n(source of truth,\njobs, locks, constraints)")]
-    Redis[("Redis 7\n(GEO, seen ZSET, pub/sub,\nrate limits, silent flags)")]
-    LLM["OpenAI-compatible LLM\n(optional; template fallback)"]
+    subgraph VM2["VM 2: Data & Worker (docker-compose.data.yml)"]
+        PG[("postgres:16-alpine (DATA_PRIVATE_IP:5432, scram-sha-256, max_connections=40)")]
+        Redis[("redis:7-alpine (DATA_PRIVATE_IP:6379, requirepass, 64mb AOF)")]
+        Migrate["migrate (one-shot scripts.migrate + seed)"]
+        Worker["worker (async loops, pool 1..15, worker:heartbeat)"]
+    end
 
-    Cust -->|"POST /api/orders\nGET /api/orders/:id\nGET /api/orders/:id/track (SSE)\nPOST /api/support/ask"| API
-    Rest -->|"POST /api/orders/:id/status"| API
-    Rider -->|"POST /api/riders/:id/location\nGET /api/riders/:id/offers\nPOST .../offers/:offerId/accept"| API
-    Pay -->|"POST /api/payments/webhook\n(HMAC X-Signature)"| API
-    Admin -->|"GET /api/admin/delays\nGET /api/admin/metrics"| API
+    Cust -->|"HTTPS /api/orders, /track (SSE), /api/support/ask"| Caddy
+    Rest -->|"HTTPS POST /api/orders/:id/status"| Caddy
+    Rider -->|"HTTPS /location, /offers, /accept"| Caddy
+    Pay -->|"HTTPS POST /api/payments/webhook (HMAC)"| Caddy
+    Admin -->|"HTTPS GET /api/admin/delays, /metrics"| Caddy
+    Caddy -->|"http://api:8000"| API
 
-    API -->|"Transactions,\nstate machine, accept"| PG
-    API -->|"GEOADD, ZADD, SMEMBERS,\npub/sub, rate limits"| Redis
-    API -->|"Tool calls (8s timeout)"| LLM
+    API -->|"Private VCN only (API_PRIVATE_IP/32 -> :5432)"| PG
+    API -->|"Private VCN only (API_PRIVATE_IP/32 -> :6379 + auth)"| Redis
+    API -->|"Tool calls (8s timeout; empty key = template)"| LLM
 
-    Worker -->|"FOR UPDATE SKIP LOCKED\ndispatch, 1s expiry, batching"| PG
-    Worker -->|"GEOSEARCH, Lua sweep,\ndrift rebuild"| Redis
+    Migrate -->|"Startup DDL & seed"| PG
+    Worker -->|"FOR UPDATE SKIP LOCKED dispatch, 1s expiry, batching"| PG
+    Worker -->|"GEOSEARCH, online IDs, Lua sweep, heartbeat, drift rebuild"| Redis
 ```
+
+### Two-VM Isolation & Connection Budget
+
+- **Public surface:** Only VM 1 exposes TCP `80`, TCP `443`, and UDP `443` via Caddy automatic TLS. Ports `5432`, `6379`, and `8000` are closed externally on both VMs.
+- **Private VCN boundary:** VM 2 binds PostgreSQL and Redis strictly to `${DATA_PRIVATE_IP}` (never `0.0.0.0`). Both the OCI Security List and VM 2 `iptables` (inserted before `REJECT`) allow TCP `5432` and `6379` only from `${API_PRIVATE_IP}/32`.
+- **Authentication:** PostgreSQL enforces `scram-sha-256`; Redis enforces `--requirepass` with `noeviction` and AOF enabled.
+- **Connection budget:** `api` (`DB_POOL_MAX_SIZE=15`) + `worker` (`DB_POOL_MAX_SIZE=15`) = `30 <= max_connections=40`, leaving headroom for migrations and read-only ops checks.
+- **Cross-process health:** `worker` writes `worker:heartbeat` to Redis (90 s TTL, cleared on shutdown) and `GET /healthz` on VM 1 checks PostgreSQL, Redis, and that heartbeat.
 
 ## 2. Dispatch Sequence (Offer, Accept, Expiry)
 
@@ -206,7 +222,10 @@ Every mutation that creates/expires/cancels a `PENDING` offer, cancels an accept
 | Rider geospatial store | Redis GEO (`riders:geo`) + sorted set (`riders:seen`) | PostGIS `geography` index | Rider coordinates are ephemeral in Redis (not historically persisted in SQL). **Why chosen:** high-frequency 5 s pings stay completely off PostgreSQL (`~20 ms` p50 / `~30 ms` p95 server-side under load). |
 | Capacity reservation | Reserve `riders.load + 1` when creating the `PENDING` offer | Reserve only on `accept` | Slightly lowers effective concurrency while an unaccepted offer sits for up to 30 s. **Why chosen:** a rider never receives two competing offers beyond capacity and accepting an offer never fails because a slot vanished. |
 | Lost pub/sub messages | Periodic 10 s snapshot reload from PostgreSQL + Redis | Kafka / Redis Streams with consumer offsets | Up to 10 s catch-up delay if a single pub/sub packet is dropped. **Why chosen:** zero extra broker infrastructure and SSE clients never hold a database connection open while streaming. |
-| Deployment topology | One codebase, two process types (`api` and `worker`) | Separate microservices | Shared Python dependencies and image size. **Why chosen:** single schema, shared domain rules, independent scaling of `api` and `worker` replicas with one command. |
+| Deployment topology | One codebase split across two `VM.Standard.E2.1.Micro` VMs over a private VCN (`docker-compose.edge.yml`: `api` + `caddy` on VM 1; `docker-compose.data.yml`: `postgres`, `redis`, `migrate`, `worker` on VM 2) | Single `E2.1.Micro` all-in-one (or separate microservices) | Cross-VM private-VCN RTT on every DB/Redis call, two hosts to deploy/patch, and `E2.1.Micro` burstable CPU limits (versus `A1.Flex` ARM64). **Why chosen:** stays strictly at \$0/month Always Free while isolating TLS/HTTP traffic from DB/Redis/worker; eliminated single-VM `65–77%` CPU steal timeouts (`300/300` delivered, `0` errors on `9a71c5e`). |
+| Surge supply count | Sum `capacity - load` strictly across rider IDs currently online in Redis (`riders:seen` within `RIDER_OFFLINE_SECONDS`), cached `1.0 s` in worker (`SurgeCache`) | `SUM(capacity - load)` over all rows in `riders` | One Redis `ZRANGEBYSCORE` per cache miss/metrics call and up to `1 s` surge staleness during sudden bursts. **Why chosen:** historical/offline eval riders no longer inflate `free_rider_slots` and suppress surge when online supply is exhausted. |
+| DB pool backpressure | Fail fast via `DB_POOL_ACQUIRE_TIMEOUT_MS` (default `3000 ms`; `10000 ms` on live VM 1) returning `503 DEPENDENCY_UNAVAILABLE` + `Retry-After: 5` | Wait indefinitely until client HTTP timeout | Brief traffic spikes shed excess requests with `503`. **Why chosen:** keeps `api` responsive and surfaces pool exhaustion cleanly in standard `ErrorResponse` format. |
+| Proxy & SSE keep-alive | Caddy `flush_interval -1` and `keepalive 30s` paired with uvicorn `--timeout-keep-alive 75` | Default proxy buffering & matched timeouts | Slightly shorter idle connection reuse from Caddy to uvicorn. **Why chosen:** zero SSE buffering and avoids race-condition `502` errors when uvicorn closes an idle socket first. |
 
 ## 5. Time Complexity & Scaling
 
@@ -230,10 +249,10 @@ Let **N** = number of online riders in Redis GEO, **K** = `DISPATCH_CANDIDATE_CO
 
 - **Structured JSON logs:** Every line carries `ts`, `level`, `logger`, `msg`, plus correlation fields (`request_id`, `order_id`, `offer_id`, `rider_id`) when present. Fields containing `token`, `password`, `secret`, or `authorization` are stripped automatically.
 - **Health & ops endpoints:**
-  - `GET /healthz`: probes PostgreSQL (`SELECT 1`) and Redis (`PING`); returns `503` with `Retry-After: 5` if either is down.
-  - `GET /api/admin/metrics`: queue depth, oldest waiting order age, pending/accepted/expired offer counts, online riders, silent-flagged riders, free slots, and surge state.
+  - `GET /healthz`: probes PostgreSQL (`SELECT 1`), Redis (`PING`), and the worker heartbeat key (`worker:heartbeat`, 90 s TTL written by VM 2 `worker`); returns `503` with `Retry-After: 5` if any check fails.
+  - `GET /api/admin/metrics`: queue depth, oldest waiting order age, pending/accepted/expired offer counts, online riders, silent-flagged riders, total riders, online-only `free_rider_slots`, and surge state (verified live in [docs/BONUS_DEMO.md](docs/BONUS_DEMO.md)).
   - `GET /api/admin/delays`: counts and orders grouped by canonical delay reason.
 - **Failure behaviour:**
-  - **Redis down:** `/healthz` returns `503`; location pings fail cleanly without touching Postgres; rate limiting fails open with a warning log; SSE falls back on reconnect; `worker` logs sweep errors and keeps retrying every 5 s; once Redis returns, `rebuild_rider_order_sets` heals any drifted `rider:{id}:orders` sets within 30 s.
-  - **Worker restart or crash:** Zero in-memory timers exist. All pending dispatch jobs (`jobs`), offer expiries (`offers.expires_at`), and assignments (`orders.rider_id`) live in PostgreSQL, so the restarted worker resumes exactly where it left off.
-  - **LLM down, slow (> 8 s), or hallucinating a conflicting status:** `POST /api/support/ask` falls back automatically to the deterministic server-side template (`source: "template"`), preserving the exact DB status line.
+  - **Redis down:** `/healthz` returns `503` (including `"worker": "error"` because the heartbeat cannot be verified); location pings fail cleanly without touching Postgres; rate limiting fails open with a warning log; SSE falls back on reconnect; `worker` logs sweep errors and keeps retrying every 5 s; once Redis returns, `rebuild_rider_order_sets` heals any drifted `rider:{id}:orders` sets within 30 s.
+  - **Worker restart or crash:** Zero in-memory timers exist. `worker:heartbeat` clears on shutdown (or expires after 90 s), making `/healthz` return `503` until the worker resumes; all pending dispatch jobs (`jobs`), offer expiries (`offers.expires_at`), and assignments (`orders.rider_id`) live in PostgreSQL, so the restarted worker resumes exactly where it left off.
+  - **LLM unconfigured, down, slow (> 8 s), or hallucinating a conflicting status:** `POST /api/support/ask` falls back automatically to the deterministic server-side template (`source: "template"`), preserving the exact DB status line. (Live VMs run with `LLM_API_KEY` empty.)
