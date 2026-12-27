@@ -101,13 +101,17 @@ Matches `.env.example` exactly:
 | `DEMO_RESTAURANT_LAT` | `12.9716` | Demo restaurant latitude |
 | `DEMO_RESTAURANT_LNG` | `77.5946` | Demo restaurant longitude |
 
-## Test logins
+## Test logins (demo-only)
 
-Demo seeding (`SEED_DEMO=true`) creates these accounts using passwords supplied solely via environment variables (no passwords committed):
+Public **demo-only** accounts seeded on the live deployment (`https://129.225.82.170.sslip.io`) via `scripts/seed.py` — do not reuse these passwords anywhere else. No admin login is published.
 
-- Customer: `customer@demo.example.com` (password from `DEMO_CUSTOMER_PASSWORD`)
-- Restaurant: `restaurant@demo.example.com` (password from `DEMO_RESTAURANT_PASSWORD`)
-- Rider: `rider@demo.example.com` (password from `DEMO_RIDER_PASSWORD`)
+| Role | Email | Password (demo-only) |
+|---|---|---|
+| `customer` | `reviewer-customer@demo.example.com` | `tomato-demo-customer-2026` |
+| `restaurant` | `reviewer-restaurant@demo.example.com` | `tomato-demo-restaurant-2026` |
+| `rider` | `reviewer-rider@demo.example.com` | `tomato-demo-rider-2026` |
+
+*(For local runs with `SEED_DEMO=true`, supply `DEMO_CUSTOMER_PASSWORD`, `DEMO_RESTAURANT_PASSWORD`, and `DEMO_RIDER_PASSWORD` in `.env` — defaults use `@demo.example.com` emails.)*
 
 ## Feature status
 
@@ -237,7 +241,7 @@ python -m scripts.simulate --base-url http://api:8000 --load
   - Client-observed (single `httpx.AsyncClient` loop): ping p50 `773.42 ms` / p95 `3125.76 ms`; offer observation lag p50 `1499.49 ms` / p95 `4849.77 ms`.
 - **Live Oracle Cloud Always Free — Topology B (two `VM.Standard.E2.1.Micro` VMs over private VCN, commit `9a71c5e` with online-only surge fix):**
   - External 100-rider / 300-order `--load` run against `https://129.225.82.170.sslip.io` with DB invariant sampling over an SSH tunnel: exit **`0`** (`212.16 s`), **`300/300`** created (`129.33 s`), **`300/300`** ready, **`300/300`** delivered, `47` intentionally ignored & reassigned, `0` `offers_expired_409`, **`0`** unexpected errors, **`84`** DB invariant samples, **`0`** invariant failures, `max_observed_rider_load = 2`, `/healthz` **`37/37`** `200` (`worker: "ok"`).
-  - Client-observed offer lag (`ready_to_first_offer_ms`, `n=300`): p50 `2276.57 ms`, p95 **`7842.45 ms`**, max `14794.26 ms`.
+  - Client-observed offer lag (`ready_to_first_offer_ms`, `n=300`): p50 `2276.57 ms`, p95 **`7842.45 ms`** (`7.8 s`, above the `2 s` target), max `14794.26 ms`.
   - Client-observed ping (`ping_latency_ms`, `n=3083`): p50 `1287.32 ms`, p95 `5108.87 ms`, max `14932.89 ms`.
 - **Earlier single-VM Oracle Cloud Always Free (`VM.Standard.E2.1.Micro`, 1 OCPU / 1 GB RAM + 2 GB swap, over public HTTPS):**
   - End-to-end smoke test passed (`200`/`201` across `/docs`, `/healthz`, eval actors, location ping, order create, signed webhook, dispatch, accept, AI support, pickup, deliver).
@@ -247,7 +251,8 @@ python -m scripts.simulate --base-url http://api:8000 --load
 
 - **Client-supplied item prices:** Accepted at `POST /api/orders` because there is no menu API; totals are still computed server-side as integers.
 - **SSE authentication header:** `GET /api/orders/:id/track` uses `Authorization: Bearer ...` per spec. Standard browser `EventSource` cannot send custom headers, so web UIs should use `fetch()` streaming.
-- **Template AI support mode:** With `LLM_API_KEY` empty, `POST /api/support/ask` runs purely from the deterministic DB/Redis template (`source: "template"`). Set `LLM_API_KEY` (and optional `LLM_API_BASE_URL` / `LLM_MODEL`) to enable tool-calling explanations with an 8 s timeout and hallucination guard.
+- **AI support provider & data flow:** Live `POST /api/support/ask` uses **Groq** (`openai/gpt-oss-20b` via `https://api.groq.com/openai/v1`) with tool calls (`get_order`, `get_order_timeline`, `get_delay_reason`, `get_eta`). Order data from those tool calls is sent to Groq to generate the explanation (the server still authors the ground-truth status line and enforces JWT customer scoping). If `LLM_API_KEY` is empty, the API errors/times out (> 8 s), or the reply contradicts the DB status, it falls back automatically to the deterministic template (`source: "template"`).
+- **Live offer lag under load:** On the two-VM `VM.Standard.E2.1.Micro` Always Free deployment, simulator-measured client-observed offer lag (`ready_to_first_offer_ms`) p95 was **`7.8 s`** (`7842.45 ms`), above the `2 s` target (by comparison, local Docker DB-measured `READY → first offer` p95 was `198.78 ms`).
 - **Single-city Redis GEO:** All riders share `riders:geo` and `riders:seen`; multi-city scale requires zone sharding (described in [ARCHITECTURE.md](ARCHITECTURE.md)).
 - **Mock payment webhook:** Tests sign events using `PAYMENT_WEBHOOK_SECRET` configured on the deployment host; no real payment gateway is called.
 
