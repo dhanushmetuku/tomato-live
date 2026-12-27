@@ -32,6 +32,11 @@ def _sign(secret: str, timestamp: int, raw_body: bytes) -> str:
     return f"t={timestamp},v1={digest}"
 
 
+def _format_exc(exc: BaseException) -> str:
+    detail = str(exc).strip()
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+
+
 def _percentile(samples: list[float], pct: float) -> float | None:
     if not samples:
         return None
@@ -192,7 +197,7 @@ async def _drive_order_delivery(
         if metrics.orders_delivered >= orders_target:
             all_delivered_event.set()
     except Exception as exc:
-        metrics.unexpected_errors.append(f"delivery_task {order_id}: {exc}")
+        metrics.unexpected_errors.append(f"delivery_task {order_id}: {_format_exc(exc)}")
 
 
 async def _rider_worker(
@@ -239,7 +244,7 @@ async def _rider_worker(
                         f"ping {rider_id}: {resp.status_code} {resp.text}"
                     )
             except Exception as exc:
-                metrics.unexpected_errors.append(f"ping_exc {rider_id}: {exc}")
+                metrics.unexpected_errors.append(f"ping_exc {rider_id}: {_format_exc(exc)}")
 
             if not sent_first_ping:
                 sent_first_ping = True
@@ -304,7 +309,7 @@ async def _rider_worker(
                     f"offers {rider_id}: {offers_resp.status_code} {offers_resp.text}"
                 )
         except Exception as exc:
-            metrics.unexpected_errors.append(f"offers_exc {rider_id}: {exc}")
+            metrics.unexpected_errors.append(f"offers_exc {rider_id}: {_format_exc(exc)}")
 
         await asyncio.sleep(rng.uniform(0.4, 0.8))
 
@@ -387,7 +392,7 @@ async def _drive_order(
         metrics.ready_at_mono[order_id] = time.monotonic()
         metrics.orders_ready += 1
     except Exception as exc:
-        metrics.unexpected_errors.append(f"order_exc {index}: {exc}")
+        metrics.unexpected_errors.append(f"order_exc {index}: {_format_exc(exc)}")
 
 
 async def _run_simulation(args: argparse.Namespace) -> int:
@@ -408,6 +413,12 @@ async def _run_simulation(args: argparse.Namespace) -> int:
     db_pool: asyncpg.Pool | None = None
     if database_url:
         db_pool = await asyncpg.create_pool(dsn=database_url, min_size=1, max_size=4)
+    else:
+        print(
+            "WARNING: --database-url / DATABASE_URL not set; "
+            "pass an SSH-tunneled Postgres URL to collect DB invariant samples.",
+            file=sys.stderr,
+        )
 
     metrics = SimMetrics()
     limits = httpx.Limits(max_connections=200, max_keepalive_connections=120)
@@ -419,6 +430,7 @@ async def _run_simulation(args: argparse.Namespace) -> int:
     initial_pings_done = [0]
 
     started_wall = time.monotonic()
+    orders_creation_elapsed = 0.0
     try:
         async with httpx.AsyncClient(
             base_url=args.base_url.rstrip("/"),
@@ -475,7 +487,7 @@ async def _run_simulation(args: argparse.Namespace) -> int:
                     try:
                         await _sample_db_invariants(db_pool, metrics, check_stuck=False)
                     except Exception as exc:
-                        metrics.unexpected_errors.append(f"db_sampler: {exc}")
+                        metrics.unexpected_errors.append(f"db_sampler: {_format_exc(exc)}")
                     try:
                         await asyncio.wait_for(stop_event.wait(), timeout=2.0)
                     except TimeoutError:
@@ -485,6 +497,7 @@ async def _run_simulation(args: argparse.Namespace) -> int:
 
             await asyncio.wait_for(ready_event.wait(), timeout=30.0)
 
+            order_launch_started = time.monotonic()
             order_tasks = [
                 asyncio.create_task(
                     _drive_order(
@@ -503,6 +516,7 @@ async def _run_simulation(args: argparse.Namespace) -> int:
                 for i in range(orders_count)
             ]
             await asyncio.gather(*order_tasks)
+            orders_creation_elapsed = round(time.monotonic() - order_launch_started, 2)
 
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
@@ -537,6 +551,8 @@ async def _run_simulation(args: argparse.Namespace) -> int:
 
         if db_pool is not None:
             await _sample_db_invariants(db_pool, metrics, check_stuck=True)
+        if metrics.db_samples == 0:
+            metrics.invariant_failures.append("zero_db_invariant_samples")
     finally:
         if db_pool is not None:
             await db_pool.close()
@@ -548,6 +564,7 @@ async def _run_simulation(args: argparse.Namespace) -> int:
         "riders": args.riders,
         "orders_target": orders_count,
         "orders_created": metrics.orders_created,
+        "orders_creation_elapsed_seconds": orders_creation_elapsed,
         "orders_ready": metrics.orders_ready,
         "orders_delivered": metrics.orders_delivered,
         "offers_ignored_intentionally": metrics.offers_ignored,
