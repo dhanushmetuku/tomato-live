@@ -418,3 +418,124 @@ async def test_sse_periodic_snapshot_recovers_missed_pubsub_and_closes(
                 saw_cancelled_snapshot = True
 
         assert saw_cancelled_snapshot is True
+
+
+async def test_mutations_use_single_pool_acquire_and_publish_status(
+    app_client: AppClientFactory,
+    db_pool: asyncpg.Pool,
+    redis_client: Redis,
+    make_settings: SettingsFactory,
+) -> None:
+    """Webhook, status transitions, and offer accept must acquire 1 DB conn, not 2."""
+    secret = secrets.token_hex(16)
+    settings = make_settings(eval_enabled=True, payment_webhook_secret=secret)
+    async with app_client(eval_enabled=True, payment_webhook_secret=secret) as (app, client):
+        actors = (
+            await client.post(
+                "/api/eval/actors",
+                json={
+                    "riders": 1,
+                    "restaurants": 1,
+                    "customers": 1,
+                    "near": {"lat": 12.9716, "lng": 77.5946},
+                    "rider_capacity": 2,
+                },
+            )
+        ).json()
+        cust_h = {"Authorization": f"Bearer {actors['customers'][0]['token']}"}
+        rest_h = {"Authorization": f"Bearer {actors['restaurants'][0]['token']}"}
+        rider = actors["riders"][0]
+        rider_h = {"Authorization": f"Bearer {rider['token']}"}
+
+        await client.post(
+            f"/api/riders/{rider['id']}/location",
+            json={"lat": 12.9716, "lng": 77.5946},
+            headers=rider_h,
+        )
+        order = (
+            await client.post(
+                "/api/orders",
+                json={
+                    "restaurant_id": actors["restaurants"][0]["id"],
+                    "items": [{"name": "Idli", "quantity": 1, "unit_price": 80}],
+                    "delivery": {"lat": 12.978, "lng": 77.600},
+                },
+                headers={**cust_h, "Idempotency-Key": "fix2-single-acq"},
+            )
+        ).json()
+        order_id = order["id"]
+
+        pubsub = redis_client.pubsub()
+        await pubsub.subscribe(f"order:{order_id}")
+        try:
+            acquires = 0
+            orig_acquire = asyncpg.Pool.acquire
+
+            def _counting_acquire(self: asyncpg.Pool, *args: Any, **kwargs: Any) -> Any:
+                nonlocal acquires
+                if self is app.state.db_pool:
+                    acquires += 1
+                return orig_acquire(self, *args, **kwargs)
+
+            asyncpg.Pool.acquire = _counting_acquire  # type: ignore[method-assign]
+            try:
+                raw = json.dumps(
+                    {
+                        "id": "evt-fix2-1",
+                        "type": "payment.succeeded",
+                        "data": {"order_id": order_id, "amount": 80},
+                    }
+                ).encode("utf-8")
+                ts = int(time.time())
+                sig = compute_webhook_signature(secret, ts, raw)
+                acquires = 0
+                assert (
+                    await client.post(
+                        "/api/payments/webhook",
+                        content=raw,
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Signature": f"t={ts},v1={sig}",
+                        },
+                    )
+                ).status_code == 200
+                assert acquires == 1, f"webhook acquired {acquires} connections"
+
+                for target in ("ACCEPTED", "READY"):
+                    acquires = 0
+                    assert (
+                        await client.post(
+                            f"/api/orders/{order_id}/status",
+                            json={"status": target},
+                            headers=rest_h,
+                        )
+                    ).status_code == 200
+                    assert acquires == 1, f"status {target} acquired {acquires} connections"
+
+                assert await process_next_dispatch_job(db_pool, redis_client, settings) is True
+                offer_id = (
+                    await client.get(f"/api/riders/{rider['id']}/offers", headers=rider_h)
+                ).json()["offers"][0]["offer_id"]
+
+                acquires = 0
+                assert (
+                    await client.post(
+                        f"/api/riders/{rider['id']}/offers/{offer_id}/accept",
+                        headers=rider_h,
+                    )
+                ).status_code == 200
+                assert acquires == 1, f"accept acquired {acquires} connections"
+            finally:
+                asyncpg.Pool.acquire = orig_acquire  # type: ignore[method-assign]
+
+            # Confirm status events were still published to Redis pub/sub.
+            events: list[dict[str, Any]] = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and len(events) < 4:
+                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.2)
+                if msg is not None and msg.get("type") == "message":
+                    events.append(json.loads(msg["data"]))
+            assert any(ev.get("payment_status") == "SUCCEEDED" for ev in events)
+            assert any(ev.get("status") == "READY" for ev in events)
+        finally:
+            await pubsub.aclose()

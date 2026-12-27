@@ -158,10 +158,11 @@ async def update_order_status_route(
     if order.status in ("DELIVERED", "CANCELLED") and order.rider_id is not None:
         await remove_order_from_rider_set(redis, rider_id=order.rider_id, order_id=order.id)
     await publish_order_status_event(
-        pool,
+        pool if order.tracking_snapshot is None else None,
         redis,
         order_id=order.id,
         avg_speed_kmh=settings.avg_speed_kmh,
+        snapshot=order.tracking_snapshot,
     )
     return _to_order_response(order)
 

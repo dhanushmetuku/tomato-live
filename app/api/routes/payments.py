@@ -94,10 +94,11 @@ async def payment_webhook(
     )
     if result.order_id is not None and result.status in ("processed", "refund_required"):
         await publish_order_status_event(
-            pool,
+            pool if result.tracking_snapshot is None else None,
             redis,
             order_id=result.order_id,
             avg_speed_kmh=settings.avg_speed_kmh,
+            snapshot=result.tracking_snapshot,
         )
     return PaymentWebhookResponse(
         status=result.status,

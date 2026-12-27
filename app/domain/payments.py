@@ -12,6 +12,7 @@ from uuid import UUID
 
 import asyncpg
 
+from app.domain.orders import OrderEventSnapshot, fetch_order_event_snapshot
 from app.errors import AppError
 from app.infra.db import run_with_tx_retry
 from app.logging_config import order_id_var
@@ -36,6 +37,7 @@ class WebhookResult:
     status: WebhookOutcome
     order_id: str | None = None
     payment_status: str | None = None
+    tracking_snapshot: OrderEventSnapshot | None = None
 
 
 def compute_webhook_signature(secret: str, timestamp: int, raw_body: bytes) -> str:
@@ -185,10 +187,12 @@ async def process_payment_succeeded(
                 """,
                 normalized_order_id,
             )
+            snapshot = await fetch_order_event_snapshot(conn, normalized_order_id)
             return WebhookResult(
                 status="refund_required",
                 order_id=normalized_order_id,
                 payment_status="REFUND_REQUIRED",
+                tracking_snapshot=snapshot,
             )
 
         await conn.execute(
@@ -199,10 +203,12 @@ async def process_payment_succeeded(
             """,
             normalized_order_id,
         )
+        snapshot = await fetch_order_event_snapshot(conn, normalized_order_id)
         return WebhookResult(
             status="processed",
             order_id=normalized_order_id,
             payment_status="SUCCEEDED",
+            tracking_snapshot=snapshot,
         )
 
     return await run_with_tx_retry(pool, _op)

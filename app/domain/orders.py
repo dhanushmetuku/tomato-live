@@ -73,6 +73,84 @@ class OrderRecord:
     updated_at: datetime
     batch_group_id: str | None = None
     batch_stops: list[dict[str, Any]] | None = None
+    tracking_snapshot: OrderEventSnapshot | None = None
+
+
+@dataclass(frozen=True)
+class OrderEventSnapshot:
+    """Order + restaurant snapshot read inside a mutation tx for post-commit SSE publishing."""
+
+    order_id: str
+    customer_id: str
+    status: OrderStatus
+    payment_status: PaymentStatus
+    rider_id: str | None
+    rest_lat: float
+    rest_lng: float
+    prep_minutes: int
+    drop_lat: float
+    drop_lng: float
+    created_at: datetime
+    accepted_at: datetime | None
+    batch_stops: list[dict[str, Any]] | None = None
+
+
+async def fetch_order_event_snapshot(
+    conn: asyncpg.Connection,
+    order_id: str,
+) -> OrderEventSnapshot | None:
+    """Fetch order/restaurant fields for tracking on an already-acquired connection."""
+    row = await conn.fetchrow(
+        """
+        SELECT
+            o.id,
+            o.customer_id,
+            o.status,
+            o.payment_status,
+            o.rider_id,
+            o.drop_lat,
+            o.drop_lng,
+            o.created_at,
+            o.batch_stops,
+            r.lat AS rest_lat,
+            r.lng AS rest_lng,
+            r.prep_minutes,
+            (
+                SELECT oe.at
+                FROM order_events oe
+                WHERE oe.order_id = o.id AND oe.to_status = 'ACCEPTED'
+                ORDER BY oe.at ASC, oe.id ASC
+                LIMIT 1
+            ) AS accepted_at
+        FROM orders o
+        JOIN restaurants r ON r.id = o.restaurant_id
+        WHERE o.id = $1::uuid
+        """,
+        order_id,
+    )
+    if row is None:
+        return None
+    raw_stops = row["batch_stops"]
+    batch_stops: list[dict[str, Any]] | None = (
+        json.loads(raw_stops)
+        if isinstance(raw_stops, str)
+        else (list(raw_stops) if raw_stops is not None else None)
+    )
+    return OrderEventSnapshot(
+        order_id=str(row["id"]),
+        customer_id=str(row["customer_id"]),
+        status=cast(OrderStatus, row["status"]),
+        payment_status=cast(PaymentStatus, row["payment_status"]),
+        rider_id=str(row["rider_id"]) if row["rider_id"] is not None else None,
+        rest_lat=float(row["rest_lat"]),
+        rest_lng=float(row["rest_lng"]),
+        prep_minutes=int(row["prep_minutes"]),
+        drop_lat=float(row["drop_lat"]),
+        drop_lng=float(row["drop_lng"]),
+        created_at=row["created_at"],
+        accepted_at=row["accepted_at"],
+        batch_stops=batch_stops,
+    )
 
 
 @dataclass(frozen=True)
@@ -467,6 +545,26 @@ async def transition_order_status(
             )
 
         assert updated is not None
-        return _row_to_order(updated)
+        snapshot = await fetch_order_event_snapshot(conn, order_id)
+        order_record = _row_to_order(updated)
+        return OrderRecord(
+            id=order_record.id,
+            customer_id=order_record.customer_id,
+            restaurant_id=order_record.restaurant_id,
+            rider_id=order_record.rider_id,
+            status=order_record.status,
+            payment_status=order_record.payment_status,
+            total=order_record.total,
+            items=order_record.items,
+            drop_lat=order_record.drop_lat,
+            drop_lng=order_record.drop_lng,
+            created_at=order_record.created_at,
+            ready_at=order_record.ready_at,
+            promised_at=order_record.promised_at,
+            updated_at=order_record.updated_at,
+            batch_group_id=order_record.batch_group_id,
+            batch_stops=order_record.batch_stops,
+            tracking_snapshot=snapshot,
+        )
 
     return await run_with_tx_retry(pool, _op)

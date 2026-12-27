@@ -134,10 +134,11 @@ async def accept_rider_offer(
     )
     await add_order_to_rider_set(redis, rider_id=accepted.rider_id, order_id=accepted.order_id)
     await publish_order_status_event(
-        pool,
+        pool if accepted.tracking_snapshot is None else None,
         redis,
         order_id=accepted.order_id,
         avg_speed_kmh=settings.avg_speed_kmh,
+        snapshot=accepted.tracking_snapshot,
     )
     return AcceptOfferResponse(
         offer_id=accepted.offer_id,

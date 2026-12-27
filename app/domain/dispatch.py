@@ -14,6 +14,7 @@ from redis.asyncio import Redis
 from app.config import Settings
 from app.domain.batching import OrderRoutePoints, evaluate_batch_plan
 from app.domain.locations import RIDERS_GEO_KEY, find_nearby_online_riders
+from app.domain.orders import OrderEventSnapshot, fetch_order_event_snapshot
 from app.domain.surge import get_surge_state, rank_surge_candidates
 from app.errors import AppError
 from app.infra.db import run_with_tx_retry
@@ -37,6 +38,7 @@ class AcceptedOffer:
     offer_id: str
     order_id: str
     rider_id: str
+    tracking_snapshot: OrderEventSnapshot | None = None
 
 
 async def list_pending_offers(pool: asyncpg.Pool, *, rider_id: str) -> list[OfferItem]:
@@ -207,7 +209,13 @@ async def accept_offer(
                 and order_row["rider_id"] is not None
                 and str(order_row["rider_id"]) == rider_id
             ):
-                return AcceptedOffer(offer_id=offer_id, order_id=order_id, rider_id=rider_id)
+                snapshot = await fetch_order_event_snapshot(conn, order_id)
+                return AcceptedOffer(
+                    offer_id=offer_id,
+                    order_id=order_id,
+                    rider_id=rider_id,
+                    tracking_snapshot=snapshot,
+                )
 
             if current["status"] == "EXPIRED" or (
                 current["status"] == "PENDING" and bool(current["is_expired"])
@@ -242,7 +250,13 @@ async def accept_offer(
             )
 
         # Load is unchanged on accept because creating the PENDING offer already reserved the slot.
-        return AcceptedOffer(offer_id=offer_id, order_id=order_id, rider_id=rider_id)
+        snapshot = await fetch_order_event_snapshot(conn, order_id)
+        return AcceptedOffer(
+            offer_id=offer_id,
+            order_id=order_id,
+            rider_id=rider_id,
+            tracking_snapshot=snapshot,
+        )
 
     accepted = await run_with_tx_retry(pool, _op)
     logger.info(

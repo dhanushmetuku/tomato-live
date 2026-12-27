@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 import asyncpg
 from fastapi import Request
@@ -16,7 +16,12 @@ from redis.asyncio import Redis
 
 from app.domain.eta import EtaResult, compute_eta
 from app.domain.locations import RIDERS_GEO_KEY, order_channel
-from app.domain.orders import OrderStatus, PaymentStatus
+from app.domain.orders import (
+    OrderEventSnapshot,
+    OrderStatus,
+    PaymentStatus,
+    fetch_order_event_snapshot,
+)
 from app.errors import AppError
 from app.infra.security import TokenClaims
 
@@ -83,6 +88,60 @@ def format_sse(event_name: str, payload: dict[str, Any]) -> str:
     return f"event: {event_name}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
 
 
+async def build_tracking_context(
+    snapshot: OrderEventSnapshot,
+    redis: Redis,
+    *,
+    avg_speed_kmh: float,
+) -> TrackingContext:
+    """Enrich an order snapshot with rider coords from Redis and ETA (no DB access)."""
+    rider_lat: float | None = None
+    rider_lng: float | None = None
+
+    if snapshot.rider_id is not None:
+        pos = await redis.geopos(RIDERS_GEO_KEY, snapshot.rider_id)
+        if pos and pos[0] is not None:
+            stored_lng, stored_lat = pos[0]
+            rider_lat = float(stored_lat)
+            rider_lng = float(stored_lng)
+
+    eta = compute_eta(
+        status=snapshot.status,
+        rest_lat=snapshot.rest_lat,
+        rest_lng=snapshot.rest_lng,
+        drop_lat=snapshot.drop_lat,
+        drop_lng=snapshot.drop_lng,
+        prep_minutes=snapshot.prep_minutes,
+        rider_id=snapshot.rider_id,
+        rider_lat=rider_lat,
+        rider_lng=rider_lng,
+        created_at=snapshot.created_at,
+        accepted_at=snapshot.accepted_at,
+        avg_speed_kmh=avg_speed_kmh,
+        order_id=snapshot.order_id,
+        batch_stops=snapshot.batch_stops,
+    )
+
+    return TrackingContext(
+        order_id=snapshot.order_id,
+        customer_id=snapshot.customer_id,
+        status=snapshot.status,
+        payment_status=snapshot.payment_status,
+        rider_id=snapshot.rider_id,
+        rest_lat=snapshot.rest_lat,
+        rest_lng=snapshot.rest_lng,
+        prep_minutes=snapshot.prep_minutes,
+        drop_lat=snapshot.drop_lat,
+        drop_lng=snapshot.drop_lng,
+        created_at=snapshot.created_at,
+        accepted_at=snapshot.accepted_at,
+        rider_lat=rider_lat,
+        rider_lng=rider_lng,
+        eta=eta,
+        batch_stops=snapshot.batch_stops,
+    )
+
+
 async def load_tracking_context(
     pool: asyncpg.Pool,
     redis: Redis,
@@ -93,106 +152,18 @@ async def load_tracking_context(
 ) -> TrackingContext:
     """Read order state briefly from Postgres and rider coords from Redis (releases conn)."""
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT
-                o.id,
-                o.customer_id,
-                o.status,
-                o.payment_status,
-                o.rider_id,
-                o.drop_lat,
-                o.drop_lng,
-                o.created_at,
-                o.batch_stops,
-                r.lat AS rest_lat,
-                r.lng AS rest_lng,
-                r.prep_minutes,
-                (
-                    SELECT oe.at
-                    FROM order_events oe
-                    WHERE oe.order_id = o.id AND oe.to_status = 'ACCEPTED'
-                    ORDER BY oe.at ASC, oe.id ASC
-                    LIMIT 1
-                ) AS accepted_at
-            FROM orders o
-            JOIN restaurants r ON r.id = o.restaurant_id
-            WHERE o.id = $1::uuid
-            """,
-            order_id,
-        )
+        snapshot = await fetch_order_event_snapshot(conn, order_id)
 
-    if row is None:
+    if snapshot is None:
         raise AppError(404, "ORDER_NOT_FOUND", "Order not found")
 
-    customer_id = str(row["customer_id"])
     if actor is not None and not (
-        actor.role == "admin" or (actor.role == "customer" and actor.actor_id == customer_id)
+        actor.role == "admin"
+        or (actor.role == "customer" and actor.actor_id == snapshot.customer_id)
     ):
         raise AppError(403, "FORBIDDEN", "Not authorized to track this order")
 
-    rider_id = str(row["rider_id"]) if row["rider_id"] is not None else None
-    rider_lat: float | None = None
-    rider_lng: float | None = None
-
-    if rider_id is not None:
-        pos = await redis.geopos(RIDERS_GEO_KEY, rider_id)
-        if pos and pos[0] is not None:
-            stored_lng, stored_lat = pos[0]
-            rider_lat = float(stored_lat)
-            rider_lng = float(stored_lng)
-
-    status = cast(OrderStatus, row["status"])
-    payment_status = cast(PaymentStatus, row["payment_status"])
-    rest_lat = float(row["rest_lat"])
-    rest_lng = float(row["rest_lng"])
-    drop_lat = float(row["drop_lat"])
-    drop_lng = float(row["drop_lng"])
-    prep_minutes = int(row["prep_minutes"])
-    created_at: datetime = row["created_at"]
-    accepted_at: datetime | None = row["accepted_at"]
-    raw_stops = row["batch_stops"]
-    batch_stops: list[dict[str, Any]] | None = (
-        json.loads(raw_stops)
-        if isinstance(raw_stops, str)
-        else (list(raw_stops) if raw_stops is not None else None)
-    )
-
-    eta = compute_eta(
-        status=status,
-        rest_lat=rest_lat,
-        rest_lng=rest_lng,
-        drop_lat=drop_lat,
-        drop_lng=drop_lng,
-        prep_minutes=prep_minutes,
-        rider_id=rider_id,
-        rider_lat=rider_lat,
-        rider_lng=rider_lng,
-        created_at=created_at,
-        accepted_at=accepted_at,
-        avg_speed_kmh=avg_speed_kmh,
-        order_id=str(row["id"]),
-        batch_stops=batch_stops,
-    )
-
-    return TrackingContext(
-        order_id=str(row["id"]),
-        customer_id=customer_id,
-        status=status,
-        payment_status=payment_status,
-        rider_id=rider_id,
-        rest_lat=rest_lat,
-        rest_lng=rest_lng,
-        prep_minutes=prep_minutes,
-        drop_lat=drop_lat,
-        drop_lng=drop_lng,
-        created_at=created_at,
-        accepted_at=accepted_at,
-        rider_lat=rider_lat,
-        rider_lng=rider_lng,
-        eta=eta,
-        batch_stops=batch_stops,
-    )
+    return await build_tracking_context(snapshot, redis, avg_speed_kmh=avg_speed_kmh)
 
 
 async def stream_order_tracking(
